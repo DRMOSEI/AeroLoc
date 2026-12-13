@@ -127,3 +127,26 @@ keyPassword=your-key-password
 - [COUI-Kit](https://github.com/ItosEO/COUI-Kit) — 原生 ColorOS 风格 Compose 组件库
 - [Leaflet](https://leafletjs.com/) / OpenStreetMap / CARTO / 高德地图瓦片 / Nominatim
 
+
+---
+
+## 许可证 / License
+
+AeroLoc 以 **GNU General Public License v3.0（GPL-3.0）** 发布，完整文本见 [LICENSE](LICENSE)。
+
+Copyright (C) 2026 Tomorisuki2333
+
+AeroLoc is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License v3.0. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY.
+
+使用的第三方库及其许可证（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）：
+
+| 库 | 许可证 |
+|---|---|
+| [libxposed/api](https://github.com/libxposed/api) | Apache-2.0 |
+| [libxposed/service](https://github.com/libxposed/service) | Apache-2.0 |
+| [COUI-Kit](https://github.com/ItosEO/COUI-Kit)（coui / coui-material3 / coui-icons） | MPL-2.0（部分内置资源另有第三方许可，见其 NOTICE） |
+| [Leaflet](https://leafletjs.com/) 1.9.4（内置于 assets） | BSD-2-Clause |
+| AndroidX（Compose、Core、Lifecycle、Activity、WebKit、DynamicAnimation 等） | Apache-2.0 |
+| Kotlin 标准库 / kotlinx.coroutines | Apache-2.0 |
+
+地图瓦片与搜索服务（OpenStreetMap、CARTO、高德地图、Nominatim）仅在运行时通过网络访问，不随应用分发，请遵守各自的使用条款。
