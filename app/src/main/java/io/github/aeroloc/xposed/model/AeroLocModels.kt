@@ -1,0 +1,131 @@
+package io.github.aeroloc.xposed.model
+
+import io.github.aeroloc.xposed.data.ConfigKeys
+
+enum class CoordSystem(val label: String) {
+    WGS84("WGS-84"),
+    GCJ02("GCJ-02 (火星)")
+}
+
+enum class TileProvider(val id: String, val label: String, val usesGcj02: Boolean) {
+    AMAP_STANDARD("amap", "高德地图 (GCJ-02)", true),
+    CARTO_VOYAGER("carto_voyager", "Carto Voyager", false),
+    CARTO_DARK("carto_dark", "Carto Dark", false),
+    OSM_STANDARD("osm", "OpenStreetMap", false)
+}
+
+enum class SpeedPreset(val label: String, val speedMps: Float) {
+    WALK("步行", 1.4f),
+    RUN("跑步", 3.5f),
+    BIKE("骑行", 6.0f),
+    DRIVE("驾车", 15.0f)
+}
+
+enum class LoopMode(val label: String) {
+    ONCE("单次"),
+    LOOP("循环"),
+    PING_PONG("往返")
+}
+
+data class AppOverride(
+    val packageName: String,
+    val latitude: Double,
+    val longitude: Double,
+    val altitude: Double = ConfigKeys.DEFAULT_ALT
+) {
+    fun serialize(): String = "$latitude,$longitude,$altitude"
+
+    companion object {
+        fun parse(packageName: String, raw: String?): AppOverride? {
+            if (raw.isNullOrBlank()) return null
+            val parts = raw.split(",")
+            if (parts.size < 2) return null
+            val lat = CoordValidator.parseFiniteDouble(parts[0]) ?: return null
+            val lng = CoordValidator.parseFiniteDouble(parts[1]) ?: return null
+            if (!CoordValidator.isValidLat(lat) || !CoordValidator.isValidLng(lng)) return null
+            val altRaw = parts.getOrNull(2)
+            val alt = if (altRaw.isNullOrBlank()) {
+                ConfigKeys.DEFAULT_ALT
+            } else {
+                val parsed = CoordValidator.parseFiniteDouble(altRaw) ?: return null
+                if (!CoordValidator.isValidAlt(parsed)) return null
+                parsed
+            }
+            return AppOverride(packageName, lat, lng, alt)
+        }
+    }
+}
+
+data class MockConfig(
+    val revision: Long = 0L,
+    val updatedAt: Long = 0L,
+    val enabled: Boolean = false,
+    val latitude: Double = ConfigKeys.DEFAULT_LAT,
+    val longitude: Double = ConfigKeys.DEFAULT_LNG,
+    val altitude: Double = ConfigKeys.DEFAULT_ALT,
+    val accuracy: Float = ConfigKeys.DEFAULT_ACCURACY,
+    val speed: Float = 0f,
+    val bearing: Float = 0f,
+    val jitterEnabled: Boolean = true,
+    val targetPackages: Set<String> = emptySet(),
+    val blockCellInfo: Boolean = true,
+    val blockWifiScan: Boolean = true,
+    val blockNmea: Boolean = true,
+    val spoofSystemNlp: Boolean = true,
+    val appOverrides: Map<String, AppOverride> = emptyMap()
+)
+
+data class FavoriteLocation(
+    val id: String,
+    val name: String,
+    val latitude: Double,
+    val longitude: Double,
+    val altitude: Double = ConfigKeys.DEFAULT_ALT
+)
+
+data class RouteWaypoint(
+    val id: String,
+    val latitude: Double,
+    val longitude: Double,
+    val label: String = ""
+)
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val appName: String,
+    val isSystem: Boolean
+)
+
+data class RouteState(
+    val isRunning: Boolean = false,
+    val isPaused: Boolean = false,
+    val currentSegmentIndex: Int = 0,
+    val progress: Float = 0f,
+    val totalDistanceMeters: Double = 0.0,
+    val traveledDistanceMeters: Double = 0.0
+)
+
+data class HookedTargetSnapshot(
+    val processName: String,
+    val uid: Int,
+    val pid: Int,
+    val stateName: String,
+    val loadedVersionCode: Long,
+    val rawTarget: Any? = null
+)
+
+data class XposedEngineStatus(
+    val connected: Boolean = false,
+    val apiVersion: Int = 0,
+    val frameworkName: String = "未连接",
+    val frameworkVersion: String = "-",
+    val frameworkVersionCode: Long = 0L,
+    val hasSystemCap: Boolean = false,
+    val hasRemoteCap: Boolean = false,
+    val scope: List<String> = emptyList(),
+    val runningTargets: List<HookedTargetSnapshot> = emptyList(),
+    val selinuxStatus: String = "未知",
+    val lastHotReloadMessage: String? = null,
+    val lastSyncError: String? = null,
+    val syncHealthy: Boolean = true
+)

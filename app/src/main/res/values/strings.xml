@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AeroLoc 虚拟定位</string>
+    <string name="xposed_description">基于 libxposed API 102 框架层 Hook 的虚拟定位引擎，支持热重载、基站/Wi-Fi 反纠偏与悬浮摇杆轨迹模拟</string>
+</resources>

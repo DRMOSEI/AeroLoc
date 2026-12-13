@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bold geometric precision location pin + reticle silhouette (monochrome-ready) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,23C40.19,23 29,34.19 29,48C29,65.25 54,85 54,85C54,85 79,65.25 79,48C79,34.19 67.81,23 54,23ZM54,58.5C48.2,58.5 43.5,53.8 43.5,48C43.5,42.2 48.2,37.5 54,37.5C59.8,37.5 64.5,42.2 64.5,48C64.5,53.8 59.8,58.5 54,58.5Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,44A4,4 0 1,1 54,52A4,4 0 1,1 54,44Z" />
+</vector>
