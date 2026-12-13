@@ -1,23 +1,24 @@
 # AeroLoc
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;b&gt;基于 libxposed API 102 的系统级虚拟定位模块&lt;/b&gt;&lt;br/&gt;
+<p align="center">
+  <b>基于 libxposed API 102 的系统级虚拟定位模块</b><br/>
   零注入目标应用 · 原子热重载 · SELinux Enforcing 安全 · COUI 原生界面
-&lt;/p&gt;
+</p>
 
-&lt;p align=&quot;center&quot;&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/Android-12%20--%2017%20(API%2031--37)-3DDC84?logo=android&amp;logoColor=white&quot; alt=&quot;Android&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/libxposed-API%20102-007AFF&quot; alt=&quot;libxposed API 102&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/SELinux-Enforcing-007AFF&quot; alt=&quot;SELinux Enforcing&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/Kotlin-2.4.20-7F52FF?logo=kotlin&amp;logoColor=white&quot; alt=&quot;Kotlin&quot;/&gt;
-  &lt;img src=&quot;https://img.shields.io/badge/UI-COUI--Kit%2017-007AFF&quot; alt=&quot;COUI-Kit&quot;/&gt;
-&lt;/p&gt;
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-12%20--%2017%20(API%2031--37)-3DDC84?logo=android&logoColor=white" alt="Android"/>
+  <img src="https://img.shields.io/badge/libxposed-API%20102-007AFF" alt="libxposed API 102"/>
+  <img src="https://img.shields.io/badge/SELinux-Enforcing-007AFF" alt="SELinux Enforcing"/>
+  <img src="https://img.shields.io/badge/Kotlin-2.4.20-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin"/>
+  <img src="https://img.shields.io/badge/UI-COUI--Kit%2017-007AFF" alt="COUI-Kit"/>
+</p>
 
-**AeroLoc** 是一款专为现代 **libxposed API 102** 打造的 Android 框架层虚拟定位模块。完全免费且开源，与传统直接向目标 App 注入代码的方案不同，AeroLoc 仅在 `system_server` 与 `com.android.phone` 中完成定位拦截与反纠偏，**不对目标应用进行Hook，保证应用安全性**，在保持 `SELinux Enforcing` 的同时支持按应用分流、独立坐标覆盖、悬浮摇杆、轨迹模拟与免重启原子热重载。在Android17上测试通过
+**AeroLoc** 是一款专为现代 **libxposed API 102** 打造的 Android 框架层虚拟定位模块。完全免费且开源，与传统直接向目标 App 注入代码的方案不同，AeroLoc 仅在 `system_server` 与 `com.android.phone` 中完成定位拦截与反纠偏，**不对目标应用进行Hook，保证应用安全性**，在保持 `SELinux Enforcing` 的同时支持按应用分流、独立坐标覆盖、悬浮摇杆、轨迹模拟与免重启原子热重载。在 Android 17 上测试通过。
+
 ---
 > **免责声明**：本项目仅供学习研究 Android 系统定位架构、LSPosed/libxposed API 102 开发与地理信息应用测试使用，请遵守当地法律法规及服务条款，切勿用于任何违规用途。本项目不赞同，不允许，也不主动提供针对公司打卡，校园跑等场景，也不接受类似场景的反馈。产生的一切法律后果由使用者自行承担。本项目仅用于合法测试、应用调试以及设备所有者明确授权的场景。
 
-##开发初衷
+## 开发初衷
 - **有时候开代理时总是会忘记关闭位置信息/使用透明代理，本意是为了防止Google Play 服务在后台读取位置信息后，将位置信息上报后导致IP“送中”，以及账号地区被送至“中国”而开发。而直接Hook GMS服务时，会导致无法通过Play服务机制认证。为此需要一个不直接hook软件本体，只hook系统，且不干扰其他不需要伪装的应用的软件**。
   
 ---
@@ -126,4 +127,3 @@ keyPassword=your-key-password
 - [COUI-Kit](https://github.com/ItosEO/COUI-Kit) — 原生 ColorOS 风格 Compose 组件库
 - [Leaflet](https://leafletjs.com/) / OpenStreetMap / CARTO / 高德地图瓦片 / Nominatim
 
-。
