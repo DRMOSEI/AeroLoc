@@ -290,7 +290,7 @@ fun EngineScreen(
                 },
                 summary = {
                     Text(
-                        "推荐作用域: android (必选) + com.android.phone (基站反纠偏)。严禁在 LSPosed 中勾选第三方目标应用，避免触发应用内反调试/Hook 检测。",
+                        "推荐作用域: system (系统框架，必选) + com.android.phone (基站反纠偏)。严禁在 LSPosed 中勾选第三方目标应用，避免触发应用内反调试/Hook 检测。",
                         color = pageColors.summary
                     )
                 }

@@ -59,27 +59,80 @@ data class HookConfigSnapshot(
 }
 
 class HookConfigState {
+    companion object {
+        const val SOFT_REBOOT_THRESHOLD_MS = 90_000L
+
+        fun isSuspectedSoftReboot(processStartElapsedMs: Long): Boolean {
+            return processStartElapsedMs >= SOFT_REBOOT_THRESHOLD_MS
+        }
+    }
+
     private val updateLock = Any()
+
+    private var rawSnapshot: HookConfigSnapshot = HookConfigSnapshot()
+
+    @Volatile
+    private var fuseTrippedAtRevision: Long = -1L
 
     @Volatile
     var snapshot: HookConfigSnapshot = HookConfigSnapshot()
         private set
 
+    val rawEnabled: Boolean
+        get() = synchronized(updateLock) { rawSnapshot.enabled }
+
+    val currentRevision: Long
+        get() = synchronized(updateLock) { rawSnapshot.revision }
+
+    val isSoftRebootFuseTripped: Boolean
+        get() = fuseTrippedAtRevision >= 0L
+
+    val fuseTrippedRevision: Long
+        get() = fuseTrippedAtRevision
+
+    fun armSoftRebootFuse(trippedAtRevision: Long = currentRevision) {
+        synchronized(updateLock) {
+            fuseTrippedAtRevision = trippedAtRevision.coerceAtLeast(0L)
+            publishSnapshotLocked()
+        }
+    }
+
+    fun clearSoftRebootFuse() {
+        synchronized(updateLock) {
+            fuseTrippedAtRevision = -1L
+            publishSnapshotLocked()
+        }
+    }
+
+    private fun publishSnapshotLocked() {
+        val trippedRev = fuseTrippedAtRevision
+        snapshot = if (trippedRev >= 0L) {
+            if (rawSnapshot.revision > trippedRev) {
+                fuseTrippedAtRevision = -1L
+                rawSnapshot
+            } else {
+                rawSnapshot.copy(enabled = false)
+            }
+        } else {
+            rawSnapshot
+        }
+    }
+
     fun updateFromPreferences(prefs: SharedPreferences) {
         synchronized(updateLock) {
-            val rawSnapshot = runCatching { prefs.getString(ConfigKeys.KEY_CONFIG_SNAPSHOT, null) }.getOrNull()
-            val rawLive = runCatching { prefs.getString(ConfigKeys.KEY_LIVE_PACKET, null) }.getOrNull()
+            val rawSnapshotJson = runCatching { prefs.getString(ConfigKeys.KEY_CONFIG_SNAPSHOT, null) }.getOrNull()
+            val rawLiveJson = runCatching { prefs.getString(ConfigKeys.KEY_LIVE_PACKET, null) }.getOrNull()
 
-            if (!rawSnapshot.isNullOrBlank()) {
-                applyConfigSnapshotJsonLocked(rawSnapshot)
-                if (!rawLive.isNullOrBlank()) {
-                    applyLivePacketJsonLocked(rawLive)
+            if (!rawSnapshotJson.isNullOrBlank()) {
+                applyConfigSnapshotJsonLocked(rawSnapshotJson)
+                if (!rawLiveJson.isNullOrBlank()) {
+                    applyLivePacketJsonLocked(rawLiveJson)
                 }
                 return
             }
 
-            if (!rawLive.isNullOrBlank()) {
-                applyLivePacketJsonLocked(rawLive)
+            if (!rawLiveJson.isNullOrBlank()) {
+                applyLivePacketJsonLocked(rawLiveJson)
             }
 
             // Backward-compatible fallback for legacy individual keys when v1 snapshot is absent
@@ -93,14 +146,14 @@ class HookConfigState {
                 }
             }
             val lat = CoordValidator.parseFiniteDouble(prefs.getString(ConfigKeys.KEY_LAT, null))
-                ?.let { CoordValidator.sanitizeLat(it) } ?: snapshot.latitude
+                ?.let { CoordValidator.sanitizeLat(it) } ?: rawSnapshot.latitude
             val lng = CoordValidator.parseFiniteDouble(prefs.getString(ConfigKeys.KEY_LNG, null))
-                ?.let { CoordValidator.sanitizeLng(it) } ?: snapshot.longitude
+                ?.let { CoordValidator.sanitizeLng(it) } ?: rawSnapshot.longitude
             val alt = CoordValidator.parseFiniteDouble(prefs.getString(ConfigKeys.KEY_ALT, null))
-                ?.let { CoordValidator.sanitizeAlt(it) } ?: snapshot.altitude
-            snapshot = HookConfigSnapshot(
-                revision = snapshot.revision,
-                updatedAt = snapshot.updatedAt,
+                ?.let { CoordValidator.sanitizeAlt(it) } ?: rawSnapshot.altitude
+            rawSnapshot = HookConfigSnapshot(
+                revision = rawSnapshot.revision,
+                updatedAt = rawSnapshot.updatedAt,
                 enabled = prefs.getBoolean(ConfigKeys.KEY_ENABLED, false),
                 latitude = lat,
                 longitude = lng,
@@ -116,6 +169,7 @@ class HookConfigState {
                 spoofSystemNlp = prefs.getBoolean(ConfigKeys.KEY_SPOOF_SYSTEM_NLP, true),
                 appOverrides = overrides
             )
+            publishSnapshotLocked()
         }
     }
 
@@ -143,8 +197,8 @@ class HookConfigState {
         }
         // Legacy fallback for individual keys
         synchronized(updateLock) {
-            val cur = snapshot
-            snapshot = when {
+            val cur = rawSnapshot
+            rawSnapshot = when {
                 key == ConfigKeys.KEY_ENABLED -> cur.copy(
                     enabled = prefs.getBoolean(ConfigKeys.KEY_ENABLED, cur.enabled)
                 )
@@ -201,6 +255,7 @@ class HookConfigState {
                 }
                 else -> cur
             }
+            publishSnapshotLocked()
         }
     }
 
@@ -226,14 +281,14 @@ class HookConfigState {
 
     private fun applyConfigSnapshotJsonLocked(raw: String?): Boolean {
         val parsed = ConfigPacketCodec.decodeConfigSnapshot(raw) ?: return false
-        val cur = snapshot
+        val cur = rawSnapshot
         if (parsed.revision < cur.revision) return false
 
         val overrides = HashMap<String, OverrideCoord>(parsed.appOverrides.size)
         parsed.appOverrides.forEach { (pkg, ov) ->
             overrides[pkg] = OverrideCoord(ov.latitude, ov.longitude, ov.altitude)
         }
-        snapshot = HookConfigSnapshot(
+        rawSnapshot = HookConfigSnapshot(
             revision = parsed.revision,
             updatedAt = parsed.updatedAt,
             enabled = parsed.enabled,
@@ -251,15 +306,16 @@ class HookConfigState {
             spoofSystemNlp = parsed.spoofSystemNlp,
             appOverrides = overrides
         )
+        publishSnapshotLocked()
         return true
     }
 
     private fun applyLivePacketJsonLocked(raw: String?): Boolean {
         val pkt = ConfigPacketCodec.decodeLivePacket(raw) ?: return false
-        val cur = snapshot
+        val cur = rawSnapshot
         if (pkt.rev < cur.revision) return false
 
-        snapshot = cur.copy(
+        rawSnapshot = cur.copy(
             revision = pkt.rev,
             updatedAt = pkt.ts,
             latitude = pkt.lat,
@@ -268,6 +324,7 @@ class HookConfigState {
             speed = pkt.speed,
             bearing = pkt.bearing
         )
+        publishSnapshotLocked()
         return true
     }
 
@@ -292,27 +349,30 @@ class HookConfigState {
      * Writes ONLY classloader-neutral primitives / JDK collections into [out] for API 102 hot reload.
      */
     fun writeToNeutralMap(out: HashMap<String, Any?>) {
-        val s = snapshot
-        out["cfg_rev"] = s.revision
-        out["cfg_updated_at"] = s.updatedAt
-        out["cfg_enabled"] = s.enabled
-        out["cfg_lat"] = s.latitude
-        out["cfg_lng"] = s.longitude
-        out["cfg_alt"] = s.altitude
-        out["cfg_acc"] = s.accuracy
-        out["cfg_spd"] = s.speed
-        out["cfg_brg"] = s.bearing
-        out["cfg_jitter"] = s.jitterEnabled
-        out["cfg_targets"] = ArrayList(s.targetPackages)
-        out["cfg_cell"] = s.blockCellInfo
-        out["cfg_wifi"] = s.blockWifiScan
-        out["cfg_nmea"] = s.blockNmea
-        out["cfg_spoof_nlp"] = s.spoofSystemNlp
-        val serializedOverrides = HashMap<String, String>()
-        s.appOverrides.forEach { (pkg, coord) ->
-            serializedOverrides[pkg] = "${coord.latitude},${coord.longitude},${coord.altitude}"
+        synchronized(updateLock) {
+            val s = rawSnapshot
+            out["cfg_rev"] = s.revision
+            out["cfg_updated_at"] = s.updatedAt
+            out["cfg_enabled"] = s.enabled
+            out["cfg_lat"] = s.latitude
+            out["cfg_lng"] = s.longitude
+            out["cfg_alt"] = s.altitude
+            out["cfg_acc"] = s.accuracy
+            out["cfg_spd"] = s.speed
+            out["cfg_brg"] = s.bearing
+            out["cfg_jitter"] = s.jitterEnabled
+            out["cfg_targets"] = ArrayList(s.targetPackages)
+            out["cfg_cell"] = s.blockCellInfo
+            out["cfg_wifi"] = s.blockWifiScan
+            out["cfg_nmea"] = s.blockNmea
+            out["cfg_spoof_nlp"] = s.spoofSystemNlp
+            out["cfg_fuse_tripped_rev"] = fuseTrippedAtRevision
+            val serializedOverrides = HashMap<String, String>()
+            s.appOverrides.forEach { (pkg, coord) ->
+                serializedOverrides[pkg] = "${coord.latitude},${coord.longitude},${coord.altitude}"
+            }
+            out["cfg_overrides"] = serializedOverrides
         }
-        out["cfg_overrides"] = serializedOverrides
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -329,7 +389,7 @@ class HookConfigState {
                     parseOverrideCoord(v)?.let { parsedOverrides[k] = it }
                 }
             }
-            snapshot = HookConfigSnapshot(
+            rawSnapshot = HookConfigSnapshot(
                 revision = (saved["cfg_rev"] as? Long)?.coerceAtLeast(0L) ?: 0L,
                 updatedAt = (saved["cfg_updated_at"] as? Long)?.coerceAtLeast(0L) ?: 0L,
                 enabled = saved["cfg_enabled"] as? Boolean ?: false,
@@ -347,6 +407,10 @@ class HookConfigState {
                 spoofSystemNlp = saved["cfg_spoof_nlp"] as? Boolean ?: true,
                 appOverrides = parsedOverrides
             )
+            fuseTrippedAtRevision = (saved["cfg_fuse_tripped_rev"] as? Long)?.let {
+                if (it >= 0L) it else -1L
+            } ?: -1L
+            publishSnapshotLocked()
         }
     }
 }

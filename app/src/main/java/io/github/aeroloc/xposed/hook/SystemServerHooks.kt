@@ -5,9 +5,10 @@ import android.location.Location
 import android.os.Binder
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
-import java.util.Locale
+import io.github.aeroloc.xposed.model.CoordTransform
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
 import java.lang.reflect.Constructor
@@ -16,6 +17,8 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Function
@@ -51,6 +54,11 @@ object SystemServerHooks {
     private const val FIX_PUSH_INTERVAL_MS = 1000L
     private const val FIX_STALE_THRESHOLD_MS = 900L
     private const val INITIAL_PUSH_DELAY_MS = 150L
+    private const val HOT_RELOAD_GRACE_MS = 1500L
+    private const val TELEPORT_RESET_LOW_SPEED_MAX_MPS = 0.05f
+    private const val TELEPORT_RESET_LOW_SPEED_DIST_M = 25.0
+    private const val TELEPORT_RESET_ANY_SPEED_DIST_M = 500.0
+    private const val LEGACY_VECTOR_MIN_FIXED_CODE = 3120L
     private const val HIT_LOG_INTERVAL_MS = 10_000L
     private const val GMS_PACKAGE = "com.google.android.gms"
     private const val EMPTY_BSSID = "02:00:00:00:00:00"
@@ -58,17 +66,10 @@ object SystemServerHooks {
     private val NONE = Any()
 
     private val LPM_DEOPTIMIZE_METHODS = setOf(
-        "onReportLocation",
-        "deliverToListeners",
-        "registerLocationRequest",
-        "getCurrentLocation",
-        "getLastLocation",
-        "putRegistration"
+        "registerLocationRequest"
     )
 
     private val LMS_DEOPTIMIZE_METHODS = setOf(
-        "getLastLocation",
-        "getCurrentLocation",
         "registerLocationListener"
     )
 
@@ -93,7 +94,10 @@ object SystemServerHooks {
         val classLoader: ClassLoader,
         val providerName: String?,
         @Volatile var lastDeliveredMs: Long = 0L,
-        @Volatile var initialPushScheduled: Boolean = false
+        @Volatile var initialPushScheduled: Boolean = false,
+        @Volatile var hasDeliveredOnce: Boolean = false,
+        @Volatile var lastAppliedLat: Double = Double.NaN,
+        @Volatile var lastAppliedLng: Double = Double.NaN
     )
 
     private val trackedRegistrations: MutableMap<Any, TrackedRegistration> =
@@ -125,16 +129,35 @@ object SystemServerHooks {
     private var activeConfigState: HookConfigState? = null
 
     @Volatile
+    private var frameworkClassLoader: ClassLoader? = null
+
+    @Volatile
+    private var cachedFgHandler: Handler? = null
+
+    @Volatile
+    private var hotReloadGraceUntilMs: Long = 0L
+
+    @Volatile
     private var isShutDown: Boolean = false
+
+    private val fgPushPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    @Volatile
+    internal var myPidProvider: () -> Int = { Process.myPid() }
 
     private val isPushingLocation = ThreadLocal<Boolean>()
 
     private val pusherRunnable = object : Runnable {
         override fun run() {
             if (isShutDown) return
-            runCatching { pushStaleFixes() }
-            if (!isShutDown) {
-                pusherHandler?.postDelayed(this, FIX_PUSH_INTERVAL_MS)
+            try {
+                pushStaleFixes()
+            } catch (t: Throwable) {
+                runCatching { Log.e(TAG, "AeroLoc-FixPusher tick failed", t) }
+            } finally {
+                if (!isShutDown) {
+                    pusherHandler?.postDelayed(this, FIX_PUSH_INTERVAL_MS)
+                }
             }
         }
     }
@@ -146,6 +169,7 @@ object SystemServerHooks {
         logger: (Int, String, String) -> Unit
     ): List<HookSpec> {
         activeConfigState = configState
+        frameworkClassLoader = classLoader
         ensureFixPusherStarted()
 
         val specs = mutableListOf<HookSpec>()
@@ -157,6 +181,14 @@ object SystemServerHooks {
         collectWifiServiceHooks(classLoader, configState, specs, metrics.wifi, dynamicInstaller, logger)
         logger(Log.INFO, TAG, metrics.summary(specs.size))
         return specs
+    }
+
+    internal fun shouldSkipDeoptimizeForFramework(
+        frameworkName: String?,
+        frameworkVersionCode: Long
+    ): Boolean {
+        return frameworkName.equals("Vector", ignoreCase = true) &&
+            frameworkVersionCode in 1L until LEGACY_VECTOR_MIN_FIXED_CODE
     }
 
     /**
@@ -173,7 +205,7 @@ object SystemServerHooks {
         if (lpmClass != null) {
             var cur: Class<*>? = lpmClass
             while (cur != null && cur != Any::class.java) {
-                cur.declaredMethods
+                safeDeclaredMethods(cur)
                     .filter { !Modifier.isAbstract(it.modifiers) && it.name in LPM_DEOPTIMIZE_METHODS }
                     .forEach { targets.add(it) }
                 cur = cur.superclass
@@ -185,7 +217,7 @@ object SystemServerHooks {
             "com.android.server.location.LocationManagerService"
         )
         if (lmsClass != null) {
-            lmsClass.declaredMethods
+            safeDeclaredMethods(lmsClass)
                 .filter { !Modifier.isAbstract(it.modifiers) && it.name in LMS_DEOPTIMIZE_METHODS }
                 .forEach { targets.add(it) }
         }
@@ -217,6 +249,10 @@ object SystemServerHooks {
         logger: (Int, String, String) -> Unit
     ) {
         if (lpmInstances.isNullOrEmpty()) return
+        frameworkClassLoader = classLoader
+        val now = SystemClock.elapsedRealtime()
+        hotReloadGraceUntilMs = now + HOT_RELOAD_GRACE_MS
+
         var lpmCount = 0
         var rebuiltCount = 0
         for (lpm in lpmInstances) {
@@ -229,10 +265,12 @@ object SystemServerHooks {
                 if (reg == null) continue
                 recordTransportMapping(reg)
                 if (reg.javaClass.simpleName == "GetCurrentLocationListenerRegistration") continue
+                if (isInProcessSystemServerRegistration(reg)) continue
                 trackedRegistrations[reg] = TrackedRegistration(
                     classLoader = classLoader,
                     providerName = providerName,
-                    lastDeliveredMs = 0L
+                    lastDeliveredMs = now,
+                    initialPushScheduled = true
                 )
                 rebuiltCount++
             }
@@ -247,7 +285,7 @@ object SystemServerHooks {
     private fun extractRegistrationsFromLpm(lpm: Any): List<Any> {
         return runCatching {
             val regField = findFieldInHierarchy(lpm.javaClass, "mRegistrations") ?: return@runCatching emptyList()
-            val lockObj = resolveLpmLock(lpm) ?: lpm
+            val lockObj = resolveLpmLock(lpm) ?: return@runCatching emptyList()
             synchronized(lockObj) {
                 val raw = regField.get(lpm) ?: return@synchronized emptyList()
                 when (raw) {
@@ -265,7 +303,6 @@ object SystemServerHooks {
             ?.let { runCatching { it.get(lpm) }.getOrNull() }
             ?: findFieldInHierarchy(lpm.javaClass, "mLock")
                 ?.let { runCatching { it.get(lpm) }.getOrNull() }
-            ?: lpm
     }
 
     /**
@@ -280,6 +317,10 @@ object SystemServerHooks {
             runCatching { pusherThread?.quitSafely() }
             pusherThread = null
             activeConfigState = null
+            frameworkClassLoader = null
+            cachedFgHandler = null
+            hotReloadGraceUntilMs = 0L
+            fgPushPending.set(false)
             synchronized(trackedRegistrations) {
                 trackedRegistrations.clear()
             }
@@ -305,6 +346,9 @@ object SystemServerHooks {
             if (pusherThread?.isAlive == true && pusherHandler != null) return
             val thread = HandlerThread("AeroLoc-FixPusher").apply {
                 isDaemon = true
+                setUncaughtExceptionHandler { t, err ->
+                    runCatching { Log.e(TAG, "Uncaught throwable on ${t.name}", err) }
+                }
                 start()
             }
             val handler = Handler(thread.looper)
@@ -314,7 +358,68 @@ object SystemServerHooks {
         }
     }
 
+    private fun resolveFgHandler(classLoader: ClassLoader): Handler? {
+        cachedFgHandler?.let { return it }
+        val resolved = runCatching {
+            val fgClass = Class.forName("com.android.server.FgThread", false, classLoader)
+            val getHandler = findMethodInHierarchy(fgClass, "getHandler")
+                ?: fgClass.getDeclaredMethod("getHandler").apply { isAccessible = true }
+            getHandler.invoke(null) as? Handler
+        }.getOrNull()
+        if (resolved != null) {
+            cachedFgHandler = resolved
+        }
+        return resolved
+    }
+
+    internal fun shouldResetLastDeliveredLocation(
+        hasDeliveredOnce: Boolean,
+        prevLat: Double,
+        prevLng: Double,
+        targetLat: Double,
+        targetLng: Double,
+        speedMps: Float
+    ): Boolean {
+        if (!hasDeliveredOnce || !prevLat.isFinite() || !prevLng.isFinite()) {
+            return true
+        }
+        if (!targetLat.isFinite() || !targetLng.isFinite()) {
+            return false
+        }
+        val distMeters = CoordTransform.haversineMeters(prevLat, prevLng, targetLat, targetLng)
+        if (distMeters > TELEPORT_RESET_ANY_SPEED_DIST_M) {
+            return true
+        }
+        return speedMps.isFinite() &&
+            speedMps <= TELEPORT_RESET_LOW_SPEED_MAX_MPS &&
+            distMeters > TELEPORT_RESET_LOW_SPEED_DIST_M
+    }
+
+    internal fun isInProcessSystemServerIdentity(identity: Any?): Boolean {
+        if (identity == null) return false
+        val isMyProcessResult = runCatching {
+            findMethodInHierarchy(identity.javaClass, "isMyProcess")?.invoke(identity) as? Boolean
+        }.getOrNull()
+        if (isMyProcessResult != null) {
+            return isMyProcessResult
+        }
+        val identityPid = runCatching {
+            findMethodInHierarchy(identity.javaClass, "getPid")?.invoke(identity) as? Int
+        }.getOrNull() ?: return false
+        return identityPid == myPidProvider()
+    }
+
+    internal fun isInProcessSystemServerRegistration(registration: Any?): Boolean {
+        if (registration == null) return false
+        val identity = runCatching {
+            findMethodInHierarchy(registration.javaClass, "getIdentity")?.invoke(registration)
+        }.getOrNull() ?: return false
+        return isInProcessSystemServerIdentity(identity)
+    }
+
     private fun pushStaleFixes() {
+        val now = SystemClock.elapsedRealtime()
+        if (now < hotReloadGraceUntilMs) return
         val cfg = activeConfigState?.snapshot ?: return
         if (!cfg.enabled) return
 
@@ -327,111 +432,246 @@ object SystemServerHooks {
             }
         }
 
-        val now = SystemClock.elapsedRealtime()
+        var anyCandidate = false
         for ((reg, tracked) in snapshotEntries) {
-            if (now - tracked.lastDeliveredMs < FIX_STALE_THRESHOLD_MS) continue
-
-            // Evaluate targeting dynamically using the latest config snapshot
+            if (isInProcessSystemServerRegistration(reg)) continue
             val callerPkg = extractPackageNameFromRegistration(reg, cfg)
             if (!cfg.isTarget(callerPkg)) continue
-
-            val spoofedResult = LocationSynthesizer.createLocationResult(
-                classLoader = tracked.classLoader,
-                config = cfg,
-                packageName = callerPkg,
-                originalResult = null,
-                fallbackProvider = tracked.providerName
-            ) ?: continue
-
-            if (pushLocationToRegistration(reg, spoofedResult)) {
-                tracked.lastDeliveredMs = now
+            val targetCoord = cfg.resolveCoord(callerPkg)
+            val needsReset = shouldResetLastDeliveredLocation(
+                hasDeliveredOnce = tracked.hasDeliveredOnce,
+                prevLat = tracked.lastAppliedLat,
+                prevLng = tracked.lastAppliedLng,
+                targetLat = targetCoord.latitude,
+                targetLng = targetCoord.longitude,
+                speedMps = cfg.speed
+            )
+            if (needsReset || now - tracked.lastDeliveredMs >= FIX_STALE_THRESHOLD_MS) {
+                anyCandidate = true
+                break
             }
+        }
+        if (!anyCandidate) return
+
+        val cl = frameworkClassLoader ?: snapshotEntries.firstOrNull()?.second?.classLoader ?: return
+        val targetHandler = resolveFgHandler(cl) ?: pusherHandler ?: return
+        if (!fgPushPending.compareAndSet(false, true)) return
+        val posted = targetHandler.post {
+            try {
+                if (isShutDown) return@post
+                pushStaleFixesOnTargetThread(cl)
+            } catch (t: Throwable) {
+                runCatching { Log.e(TAG, "FixPusher execution on target thread failed", t) }
+            } finally {
+                fgPushPending.set(false)
+            }
+        }
+        if (!posted) {
+            fgPushPending.set(false)
+        }
+    }
+
+    private fun pushStaleFixesOnTargetThread(fallbackCl: ClassLoader) {
+        if (SystemClock.elapsedRealtime() < hotReloadGraceUntilMs) return
+        val cfg = activeConfigState?.snapshot ?: return
+        if (!cfg.enabled) return
+
+        val snapshotEntries: List<Pair<Any, TrackedRegistration>> = synchronized(trackedRegistrations) {
+            if (trackedRegistrations.isEmpty()) return
+            ArrayList<Pair<Any, TrackedRegistration>>(trackedRegistrations.size).apply {
+                for ((reg, tracked) in trackedRegistrations) {
+                    if (reg != null) add(reg to tracked)
+                }
+            }
+        }
+
+        val targetLpms = IdentityHashMap<Any, Boolean>()
+        for ((reg, _) in snapshotEntries) {
+            if (!isRegistrationRegistered(reg)) {
+                trackedRegistrations.remove(reg)
+                continue
+            }
+            if (isInProcessSystemServerRegistration(reg)) {
+                trackedRegistrations.remove(reg)
+                continue
+            }
+            val callerPkg = extractPackageNameFromRegistration(reg, cfg)
+            if (!cfg.isTarget(callerPkg)) continue
+            extractOuterLpm(reg)?.let { lpm ->
+                seenLpms.add(lpm)
+                targetLpms[lpm] = java.lang.Boolean.TRUE
+            }
+        }
+
+        for (lpm in targetLpms.keys) {
+            pushFixesForLpm(lpm = lpm, cfg = cfg, fallbackCl = fallbackCl, targetSingleReg = null)
         }
     }
 
     /**
-     * Pushes a synthesized LocationResult into a tracked Registration.
-     * 1. Verifies isRegistered() (removes stale entries) and isActive() (skips inactive).
-     * 2. Attempts standard acceptLocationChange(result) + executeOperation(op) under outerLpm lock.
-     * 3. If acceptLocationChange returns null (filtered by minUpdateDistance/minUpdateInterval) or fails,
-     *    falls back directly to LocationTransport.deliverOnLocationChanged(result, null) under isPushingLocation.
+     * Delivers synthesized LocationResults through the framework's native
+     * ListenerMultiplexer.deliverToListeners(Function) on FgThread (with real mMultiplexerLock
+     * and mReentrancyGuard), or falls back strictly to a non-null real LPM lock.
      */
-    private fun pushLocationToRegistration(registration: Any, locationResult: Any): Boolean {
-        val isRegMethod = findMethodInHierarchy(registration.javaClass, "isRegistered")
-        if (isRegMethod != null) {
-            val registered = runCatching { isRegMethod.invoke(registration) as? Boolean }.getOrNull()
-            if (registered == false) {
-                trackedRegistrations.remove(registration)
-                return false
-            }
-        }
-
-        if (!isRegistrationActive(registration)) {
-            return false
-        }
-
-        recordTransportMapping(registration)
+    private fun pushFixesForLpm(
+        lpm: Any,
+        cfg: HookConfigSnapshot,
+        fallbackCl: ClassLoader,
+        targetSingleReg: Any?
+    ) {
+        val providerName = extractProviderName(lpm)
+        val lpmCl = lpm.javaClass.classLoader ?: fallbackCl
+        val deliverMethod = findMethodInHierarchy(lpm.javaClass, "deliverToListeners", Function::class.java)
 
         isPushingLocation.set(true)
         try {
-            // Path A: Standard acceptLocationChange + executeOperation inside outerLpm lock
-            val deliveredViaAccept = runCatching {
-                val acceptMethod = findMethodInHierarchy(
-                    registration.javaClass,
-                    "acceptLocationChange",
-                    locationResult.javaClass
-                ) ?: findMethodByArityFallback(registration.javaClass, "acceptLocationChange", 1)
-                    ?: return@runCatching false
-
-                val outerLpm = extractOuterLpm(registration)
-                val lockObj = resolveLpmLock(outerLpm)
-                val operation = if (lockObj != null) {
-                    synchronized(lockObj) { acceptMethod.invoke(registration, locationResult) }
-                } else {
-                    acceptMethod.invoke(registration, locationResult)
+            if (deliverMethod != null) {
+                val opFn = Function<Any?, Any?> { reg ->
+                    if (reg == null) return@Function null
+                    if (targetSingleReg != null && reg !== targetSingleReg) return@Function null
+                    buildAcceptOperationForRegistration(
+                        reg = reg,
+                        lpmClassLoader = lpmCl,
+                        providerName = providerName,
+                        cfg = cfg
+                    )
                 }
+                runCatching {
+                    deliverMethod.invoke(lpm, opFn)
+                }.onFailure { err ->
+                    runCatching { Log.w(TAG, "deliverToListeners failed on ${lpm.javaClass.simpleName}: ${err.message}") }
+                }
+                return
+            }
 
-                if (operation != null) {
-                    val execMethod = findMethodInHierarchy(
-                        registration.javaClass,
-                        "executeOperation",
-                        operation.javaClass
-                    ) ?: findMethodByArityFallback(registration.javaClass, "executeOperation", 1)
-                    if (execMethod != null) {
-                        execMethod.invoke(registration, operation)
-                        return@runCatching true
+            // OEM ROM fallback: only execute if a real mMultiplexerLock/mLock is found,
+            // performing both acceptLocationChange and executeOperation inside the same lock.
+            val lockObj = resolveLpmLock(lpm) ?: return
+            val regField = findFieldInHierarchy(lpm.javaClass, "mRegistrations")
+            synchronized(lockObj) {
+                val regs: List<Any> = if (targetSingleReg != null) {
+                    listOf(targetSingleReg)
+                } else if (regField != null) {
+                    when (val raw = runCatching { regField.get(lpm) }.getOrNull()) {
+                        is Map<*, *> -> raw.values.filterNotNull()
+                        is Collection<*> -> raw.filterNotNull()
+                        else -> emptyList()
                     }
+                } else {
+                    emptyList()
                 }
-                false
-            }.getOrDefault(false)
-
-            if (deliveredViaAccept) return true
-
-            // Path B: Direct LocationTransport.deliverOnLocationChanged(locationResult, null) bypass
-            return runCatching {
-                val getListener = findMethodInHierarchy(registration.javaClass, "getListener")
-                    ?: return@runCatching false
-                val transport = getListener.invoke(registration) ?: return@runCatching false
-
-                val deliver2 = findMethodByArityFallback(transport.javaClass, "deliverOnLocationChanged", 2)
-                if (deliver2 != null) {
-                    deliver2.invoke(transport, locationResult, null)
-                    return@runCatching true
+                for (reg in regs) {
+                    if (!isRegistrationRegistered(reg)) {
+                        trackedRegistrations.remove(reg)
+                        continue
+                    }
+                    if (!isRegistrationActive(reg)) continue
+                    val op = buildAcceptOperationForRegistration(
+                        reg = reg,
+                        lpmClassLoader = lpmCl,
+                        providerName = providerName,
+                        cfg = cfg
+                    ) ?: continue
+                    val execMethod = findMethodInHierarchy(
+                        reg.javaClass,
+                        "executeOperation",
+                        op.javaClass
+                    ) ?: findMethodByArityFallback(reg.javaClass, "executeOperation", 1)
+                    runCatching { execMethod?.invoke(reg, op) }
                 }
-                val deliver1 = findMethodInHierarchy(
-                    transport.javaClass,
-                    "deliverOnLocationChanged",
-                    locationResult.javaClass
-                ) ?: findMethodByArityFallback(transport.javaClass, "deliverOnLocationChanged", 1)
-                if (deliver1 != null) {
-                    deliver1.invoke(transport, locationResult)
-                    return@runCatching true
-                }
-                false
-            }.getOrDefault(false)
+            }
         } finally {
             isPushingLocation.remove()
         }
+    }
+
+    private fun buildAcceptOperationForRegistration(
+        reg: Any,
+        lpmClassLoader: ClassLoader,
+        providerName: String?,
+        cfg: HookConfigSnapshot
+    ): Any? {
+        if (reg.javaClass.simpleName == "GetCurrentLocationListenerRegistration") return null
+        if (isInProcessSystemServerRegistration(reg)) return null
+        recordTransportMapping(reg)
+
+        val callerPkg = extractPackageNameFromRegistration(reg, cfg)
+        if (!cfg.isTarget(callerPkg)) return null
+
+        val tracked = synchronized(trackedRegistrations) {
+            trackedRegistrations[reg] ?: TrackedRegistration(
+                classLoader = lpmClassLoader,
+                providerName = providerName,
+                lastDeliveredMs = 0L,
+                initialPushScheduled = true
+            ).also { trackedRegistrations[reg] = it }
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val targetCoord = cfg.resolveCoord(callerPkg)
+        val needsReset = shouldResetLastDeliveredLocation(
+            hasDeliveredOnce = tracked.hasDeliveredOnce,
+            prevLat = tracked.lastAppliedLat,
+            prevLng = tracked.lastAppliedLng,
+            targetLat = targetCoord.latitude,
+            targetLng = targetCoord.longitude,
+            speedMps = cfg.speed
+        )
+        if (!needsReset && now - tracked.lastDeliveredMs < FIX_STALE_THRESHOLD_MS) {
+            return null
+        }
+
+        if (needsReset) {
+            resetLastDeliveredLocation(reg)
+            tracked.hasDeliveredOnce = true
+            tracked.lastAppliedLat = targetCoord.latitude
+            tracked.lastAppliedLng = targetCoord.longitude
+        }
+
+        val spoofedResult = LocationSynthesizer.createLocationResult(
+            classLoader = tracked.classLoader,
+            config = cfg,
+            packageName = callerPkg,
+            originalResult = null,
+            fallbackProvider = providerName ?: tracked.providerName
+        ) ?: return null
+
+        val acceptMethod = findMethodInHierarchy(
+            reg.javaClass,
+            "acceptLocationChange",
+            spoofedResult.javaClass
+        ) ?: findMethodByArityFallback(reg.javaClass, "acceptLocationChange", 1)
+            ?: return null
+
+        tracked.lastDeliveredMs = now
+        val operation = runCatching { acceptMethod.invoke(reg, spoofedResult) }.getOrNull()
+        if (operation != null) {
+            tracked.hasDeliveredOnce = true
+            tracked.lastAppliedLat = targetCoord.latitude
+            tracked.lastAppliedLng = targetCoord.longitude
+        }
+        return operation
+    }
+
+    private fun resetLastDeliveredLocation(registration: Any) {
+        runCatching {
+            val setter = findMethodInHierarchy(
+                registration.javaClass,
+                "setLastDeliveredLocation",
+                Location::class.java
+            ) ?: findMethodByArityFallback(registration.javaClass, "setLastDeliveredLocation", 1)
+            if (setter != null) {
+                setter.invoke(registration, null)
+                return
+            }
+            val field = findFieldInHierarchy(registration.javaClass, "mLastLocation")
+            field?.set(registration, null)
+        }
+    }
+
+    private fun isRegistrationRegistered(registration: Any): Boolean {
+        val isRegMethod = findMethodInHierarchy(registration.javaClass, "isRegistered") ?: return true
+        return runCatching { isRegMethod.invoke(registration) as? Boolean }.getOrNull() != false
     }
 
     private fun isRegistrationActive(registration: Any): Boolean {
@@ -454,27 +694,10 @@ object SystemServerHooks {
         configState: HookConfigState
     ) {
         recordTransportMapping(registration)
-        val isGetCurrent = registration.javaClass.simpleName == "GetCurrentLocationListenerRegistration"
-        if (isGetCurrent) {
-            val cfg = configState.snapshot
-            val callerPkg = extractPackageNameFromRegistration(registration, cfg)
-            if (cfg.enabled && cfg.isTarget(callerPkg)) {
-                val regRef = WeakReference(registration)
-                pusherHandler?.postDelayed({
-                    val regObj = regRef.get() ?: return@postDelayed
-                    val latestCfg = configState.snapshot
-                    val latestPkg = extractPackageNameFromRegistration(regObj, latestCfg)
-                    if (!latestCfg.enabled || !latestCfg.isTarget(latestPkg)) return@postDelayed
-                    val spoofed = LocationSynthesizer.createLocationResult(
-                        classLoader = classLoader,
-                        config = latestCfg,
-                        packageName = latestPkg,
-                        originalResult = null,
-                        fallbackProvider = providerName
-                    ) ?: return@postDelayed
-                    pushLocationToRegistration(regObj, spoofed)
-                }, 50L)
-            }
+        if (registration.javaClass.simpleName == "GetCurrentLocationListenerRegistration") {
+            return
+        }
+        if (isInProcessSystemServerRegistration(registration)) {
             return
         }
 
@@ -491,20 +714,28 @@ object SystemServerHooks {
         if (cfg.enabled && cfg.isTarget(callerPkg) && !tracked.initialPushScheduled) {
             tracked.initialPushScheduled = true
             val regRef = WeakReference(registration)
-            pusherHandler?.postDelayed({
-                val regObj = regRef.get() ?: return@postDelayed
-                val latestCfg = configState.snapshot
-                val latestPkg = extractPackageNameFromRegistration(regObj, latestCfg)
-                if (!latestCfg.enabled || !latestCfg.isTarget(latestPkg)) return@postDelayed
-                val spoofed = LocationSynthesizer.createLocationResult(
-                    classLoader = classLoader,
-                    config = latestCfg,
-                    packageName = latestPkg,
-                    originalResult = null,
-                    fallbackProvider = providerName
-                ) ?: return@postDelayed
-                if (pushLocationToRegistration(regObj, spoofed)) {
-                    tracked.lastDeliveredMs = SystemClock.elapsedRealtime()
+            val targetHandler = resolveFgHandler(classLoader) ?: pusherHandler
+            targetHandler?.postDelayed({
+                try {
+                    if (isShutDown) return@postDelayed
+                    val regObj = regRef.get() ?: return@postDelayed
+                    val latestCfg = configState.snapshot
+                    val latestPkg = extractPackageNameFromRegistration(regObj, latestCfg)
+                    if (!latestCfg.enabled || !latestCfg.isTarget(latestPkg)) return@postDelayed
+                    if (isInProcessSystemServerRegistration(regObj)) return@postDelayed
+                    if (!isRegistrationRegistered(regObj)) {
+                        trackedRegistrations.remove(regObj)
+                        return@postDelayed
+                    }
+                    val outerLpm = extractOuterLpm(regObj) ?: return@postDelayed
+                    pushFixesForLpm(
+                        lpm = outerLpm,
+                        cfg = latestCfg,
+                        fallbackCl = classLoader,
+                        targetSingleReg = regObj
+                    )
+                } catch (t: Throwable) {
+                    runCatching { Log.e(TAG, "Initial fix push failed", t) }
                 }
             }, INITIAL_PUSH_DELAY_MS)
         }
@@ -528,7 +759,7 @@ object SystemServerHooks {
         }
 
         // 0. LocationProviderManager constructors -> capture every live LPM instance
-        val ctors = lpmClass.declaredConstructors
+        val ctors = safeDeclaredConstructors(lpmClass)
         if (ctors.isEmpty()) metrics.skipped++
         ctors.forEach { ctor ->
             specs.add(HookSpec(hookIdFor(ctor), ctor, XposedInterface.Hooker { chain ->
@@ -540,8 +771,12 @@ object SystemServerHooks {
         }
 
         // 1. LocationProviderManager.getLastLocation(...)
-        val getLastMethods = lpmClass.declaredMethods
-            .filter { it.name == "getLastLocation" && !Modifier.isAbstract(it.modifiers) }
+        val getLastMethods = safeDeclaredMethods(lpmClass)
+            .filter {
+                it.name == "getLastLocation" &&
+                    !Modifier.isAbstract(it.modifiers) &&
+                    HookReturnGuards.isLocationReturnType(it.returnType)
+            }
         if (getLastMethods.isEmpty()) metrics.skipped++
         getLastMethods.forEach { method ->
             specs.add(HookSpec(hookIdFor(method), method, XposedInterface.Hooker { chain ->
@@ -562,7 +797,7 @@ object SystemServerHooks {
         }
 
         // 2. LocationProviderManager.getCurrentLocation(...)
-        val getCurrentMethods = lpmClass.declaredMethods
+        val getCurrentMethods = safeDeclaredMethods(lpmClass)
             .filter { it.name == "getCurrentLocation" && !Modifier.isAbstract(it.modifiers) }
         if (getCurrentMethods.isEmpty()) metrics.skipped++
         getCurrentMethods.forEach { method ->
@@ -574,7 +809,9 @@ object SystemServerHooks {
                 val callerPkg = extractPackageNameFromArgs(chain.thisObject, chain.args, cfg)
                 if (cfg.isTarget(callerPkg)) {
                     val providerName = extractProviderName(chain.thisObject)
-                    val handled = tryHandleGetCurrentLocation(
+                    val res = tryHandleGetCurrentLocation(
+                        classLoader = classLoader,
+                        returnType = method.returnType,
                         args = chain.args,
                         cfg = cfg,
                         callerPkg = callerPkg,
@@ -582,8 +819,8 @@ object SystemServerHooks {
                         methodLabel = "LPM.getCurrentLocation",
                         logger = logger
                     )
-                    if (handled != null) {
-                        return@Hooker handled
+                    if (res.handled) {
+                        return@Hooker res.value
                     }
                 }
                 chain.proceed()
@@ -592,7 +829,7 @@ object SystemServerHooks {
         }
 
         // 3. LocationProviderManager.onReportLocation(LocationResult)
-        val onReportMethods = lpmClass.declaredMethods
+        val onReportMethods = safeDeclaredMethods(lpmClass)
             .filter { it.name == "onReportLocation" && !Modifier.isAbstract(it.modifiers) }
         if (onReportMethods.isEmpty()) metrics.skipped++
         onReportMethods.forEach { method ->
@@ -604,9 +841,10 @@ object SystemServerHooks {
                 val cfg = configState.snapshot
                 if (lpm != null && cfg.enabled && cfg.spoofSystemNlp && cfg.targetPackages.isNotEmpty()) {
                     val activeRegs = extractRegistrationsFromLpm(lpm).filter { isRegistrationActive(it) }
+                    val hasInProcessReg = activeRegs.any { isInProcessSystemServerRegistration(it) }
                     val activePkgs = activeRegs.map { extractPackageNameFromRegistration(it, cfg) }
                     val hasNonTargetActive = activePkgs.any { !cfg.isTarget(it) }
-                    if (!hasNonTargetActive) {
+                    if (activeRegs.isNotEmpty() && !hasInProcessReg && !hasNonTargetActive) {
                         val distinctTargetPkgs = activePkgs.filterNotNull().distinct()
                         val overridePkg = if (distinctTargetPkgs.size == 1) distinctTargetPkgs[0] else null
                         val providerName = extractProviderName(lpm)
@@ -660,7 +898,7 @@ object SystemServerHooks {
             "com.android.server.location.provider.LocationProviderManager\$Registration"
         )
         if (multiplexerClass != null) {
-            val putMethods = multiplexerClass.declaredMethods
+            val putMethods = safeDeclaredMethods(multiplexerClass)
                 .filter { !Modifier.isAbstract(it.modifiers) && it.name == "putRegistration" }
             if (putMethods.isEmpty()) metrics.skipped++
             putMethods.forEach { method ->
@@ -698,7 +936,8 @@ object SystemServerHooks {
             }
 
             // 5a. Delivery hooks
-            val deliveryCandidates = regClass.declaredMethods.filter { m ->
+            val regDeclaredMethods = safeDeclaredMethods(regClass)
+            val deliveryCandidates = regDeclaredMethods.filter { m ->
                 !Modifier.isAbstract(m.modifiers) &&
                     (m.name == "acceptLocationChange" || m.name == "deliverLocation" || m.name == "onLocationChanged")
             }
@@ -714,12 +953,23 @@ object SystemServerHooks {
                     if (isPushingLocation.get() == true) {
                         return@Hooker chain.proceed()
                     }
+                    if (isInProcessSystemServerRegistration(registration)) {
+                        return@Hooker chain.proceed()
+                    }
 
                     val cfg = configState.snapshot
-                    if (!cfg.enabled) return@Hooker chain.proceed()
+                    if (!cfg.enabled) {
+                        if (registration != null) {
+                            trackedRegistrations[registration]?.hasDeliveredOnce = false
+                        }
+                        return@Hooker chain.proceed()
+                    }
 
                     val callerPkg = extractPackageNameFromRegistration(registration, cfg)
                     if (!cfg.isTarget(callerPkg)) {
+                        if (registration != null) {
+                            trackedRegistrations[registration]?.hasDeliveredOnce = false
+                        }
                         return@Hooker chain.proceed()
                     }
 
@@ -745,6 +995,14 @@ object SystemServerHooks {
                     }
                     if (replaced) {
                         val coord = cfg.resolveCoord(callerPkg)
+                        if (registration != null) {
+                            trackedRegistrations[registration]?.let { tr ->
+                                tr.lastDeliveredMs = SystemClock.elapsedRealtime()
+                                tr.hasDeliveredOnce = true
+                                tr.lastAppliedLat = coord.latitude
+                                tr.lastAppliedLng = coord.longitude
+                            }
+                        }
                         logInterceptHit(
                             logger,
                             callerPkg,
@@ -762,7 +1020,7 @@ object SystemServerHooks {
             }
 
             // 5b. Lifecycle hooks (onRegister / onUnregister)
-            val lifecycleCandidates = regClass.declaredMethods.filter { m ->
+            val lifecycleCandidates = regDeclaredMethods.filter { m ->
                 !Modifier.isAbstract(m.modifiers) && (m.name == "onRegister" || m.name == "onUnregister")
             }
             lifecycleCandidates.forEach { method ->
@@ -803,7 +1061,7 @@ object SystemServerHooks {
                 metrics.skipped++
                 continue
             }
-            val deliverMethods = transportClass.declaredMethods
+            val deliverMethods = safeDeclaredMethods(transportClass)
                 .filter { !Modifier.isAbstract(it.modifiers) && it.name == "deliverOnLocationChanged" }
             if (deliverMethods.isEmpty()) metrics.skipped++
             deliverMethods.forEach { method ->
@@ -817,6 +1075,7 @@ object SystemServerHooks {
 
                     val transport = chain.thisObject ?: return@Hooker chain.proceed()
                     val reg = transportToReg[transport]?.get() ?: return@Hooker chain.proceed()
+                    if (isInProcessSystemServerRegistration(reg)) return@Hooker chain.proceed()
                     val callerPkg = extractPackageNameFromRegistration(reg, cfg)
                     if (!cfg.isTarget(callerPkg)) return@Hooker chain.proceed()
 
@@ -845,6 +1104,12 @@ object SystemServerHooks {
                     }
                     if (replaced) {
                         val coord = cfg.resolveCoord(callerPkg)
+                        trackedRegistrations[reg]?.let { tr ->
+                            tr.lastDeliveredMs = SystemClock.elapsedRealtime()
+                            tr.hasDeliveredOnce = true
+                            tr.lastAppliedLat = coord.latitude
+                            tr.lastAppliedLng = coord.longitude
+                        }
                         logInterceptHit(
                             logger,
                             callerPkg,
@@ -877,16 +1142,28 @@ object SystemServerHooks {
     }
 
     private fun tryHandleGetCurrentLocation(
+        classLoader: ClassLoader,
+        returnType: Class<*>,
         args: List<Any?>,
         cfg: HookConfigSnapshot,
         callerPkg: String?,
         providerName: String?,
         methodLabel: String,
         logger: (Int, String, String) -> Unit
-    ): Any? {
-        val handler = pusherHandler ?: return null
-        val (callbackObj, onLocationMethod) = findLocationCallback(args) ?: return null
-        val cancelTransport = createCancellationSignalTransport() ?: return null
+    ): ShortCircuitResult {
+        if (!HookReturnGuards.isGetCurrentLocationSupportedReturnType(returnType)) {
+            return ShortCircuitResult(handled = false, value = null)
+        }
+        val handler = resolveFgHandler(classLoader) ?: pusherHandler
+            ?: return ShortCircuitResult(handled = false, value = null)
+        val (callbackObj, onLocationMethod) = findLocationCallback(args)
+            ?: return ShortCircuitResult(handled = false, value = null)
+        val retGuard = HookReturnGuards.resolveGetCurrentLocationReturn(returnType) {
+            createCancellationSignalTransport()
+        }
+        if (!retGuard.handled) {
+            return retGuard
+        }
         val spoofedLocation = LocationSynthesizer.createLocation(cfg, callerPkg, providerName)
         logInterceptHit(
             logger,
@@ -897,20 +1174,22 @@ object SystemServerHooks {
             spoofedLocation.longitude
         )
         handler.post {
-            runCatching {
+            try {
                 onLocationMethod.invoke(callbackObj, spoofedLocation)
-            }.onFailure { err ->
-                logger(Log.WARN, TAG, "$methodLabel async callback.onLocation failed for $callerPkg: ${err.message}")
+            } catch (t: Throwable) {
+                runCatching {
+                    logger(Log.WARN, TAG, "$methodLabel async callback.onLocation failed for $callerPkg: ${t.message}")
+                }
             }
         }
-        return cancelTransport
+        return retGuard
     }
 
     private fun findLocationCallback(args: List<Any?>): Pair<Any, Method>? {
         for (arg in args) {
             if (arg == null) continue
             val m = findMethodInHierarchy(arg.javaClass, "onLocation", Location::class.java)
-                ?: arg.javaClass.methods.firstOrNull { candidate ->
+                ?: safeMethods(arg.javaClass).firstOrNull { candidate ->
                     candidate.name == "onLocation" &&
                         candidate.parameterCount == 1 &&
                         candidate.parameterTypes[0] == Location::class.java
@@ -945,8 +1224,13 @@ object SystemServerHooks {
             return
         }
 
-        val getLastMethods = lmsClass.declaredMethods
-            .filter { it.name == "getLastLocation" && !Modifier.isAbstract(it.modifiers) }
+        val lmsDeclaredMethods = safeDeclaredMethods(lmsClass)
+        val getLastMethods = lmsDeclaredMethods
+            .filter {
+                it.name == "getLastLocation" &&
+                    !Modifier.isAbstract(it.modifiers) &&
+                    HookReturnGuards.isLocationReturnType(it.returnType)
+            }
         if (getLastMethods.isEmpty()) metrics.skipped++
         getLastMethods.forEach { method ->
             val knownPkgIdx = resolveKnownPackageParamIndex(method, skipFirstStringIfProvider = true)
@@ -966,7 +1250,7 @@ object SystemServerHooks {
             metrics.installed++
         }
 
-        val getCurrentMethods = lmsClass.declaredMethods
+        val getCurrentMethods = lmsDeclaredMethods
             .filter { it.name == "getCurrentLocation" && !Modifier.isAbstract(it.modifiers) }
         if (getCurrentMethods.isEmpty()) metrics.skipped++
         getCurrentMethods.forEach { method ->
@@ -978,7 +1262,9 @@ object SystemServerHooks {
                 val callerPkg = extractPackageNameFromArgs(chain.thisObject, chain.args, cfg, knownPkgIdx)
                 if (cfg.isTarget(callerPkg)) {
                     val providerArg = chain.args.firstOrNull { it is String && it in KNOWN_PROVIDERS } as? String
-                    val handled = tryHandleGetCurrentLocation(
+                    val res = tryHandleGetCurrentLocation(
+                        classLoader = classLoader,
+                        returnType = method.returnType,
                         args = chain.args,
                         cfg = cfg,
                         callerPkg = callerPkg,
@@ -986,8 +1272,8 @@ object SystemServerHooks {
                         methodLabel = "LMS.getCurrentLocation",
                         logger = logger
                     )
-                    if (handled != null) {
-                        return@Hooker handled
+                    if (res.handled) {
+                        return@Hooker res.value
                     }
                 }
                 chain.proceed()
@@ -1017,7 +1303,7 @@ object SystemServerHooks {
                 metrics.skipped++
                 continue
             }
-            val addListeners = providerClass.declaredMethods
+            val addListeners = safeDeclaredMethods(providerClass)
                 .filter { !Modifier.isAbstract(it.modifiers) && it.name == "addListener" }
             if (addListeners.isEmpty()) metrics.skipped++
             addListeners.forEach { method ->
@@ -1029,7 +1315,10 @@ object SystemServerHooks {
 
                     val callerPkg = extractPackageNameFromArgs(chain.thisObject, chain.args, cfg, knownPkgIdx)
                     if (cfg.isTarget(callerPkg)) {
-                        return@Hooker null
+                        val retGuard = HookReturnGuards.resolveSuccessSuppressValue(method.returnType)
+                        if (retGuard.handled) {
+                            return@Hooker retGuard.value
+                        }
                     }
                     chain.proceed()
                 }))
@@ -1047,11 +1336,14 @@ object SystemServerHooks {
                 metrics.skipped++
                 continue
             }
-            clazz.declaredMethods
+            safeDeclaredMethods(clazz)
                 .filter { !Modifier.isAbstract(it.modifiers) && it.name == "deliverToListeners" }
                 .forEach { method ->
                     if (!hookedMethods.add(method)) return@forEach
                     specs.add(HookSpec(hookIdFor(method), method, XposedInterface.Hooker { chain ->
+                        if (isPushingLocation.get() == true) {
+                            return@Hooker chain.proceed()
+                        }
                         val targetObj = chain.thisObject
                         val targetClassName = targetObj?.javaClass?.name ?: return@Hooker chain.proceed()
                         val isFilteredGnssProvider = targetClassName.contains("GnssNmeaProvider") ||
@@ -1107,7 +1399,7 @@ object SystemServerHooks {
             "checkFineLocationAccess",
             "checkCoarseLocationAccess"
         )
-        val methods = trClass.declaredMethods
+        val methods = safeDeclaredMethods(trClass)
             .filter { !Modifier.isAbstract(it.modifiers) && it.name in accessCheckNames }
         if (methods.isEmpty()) metrics.skipped++
         methods.forEach { method ->
@@ -1119,7 +1411,10 @@ object SystemServerHooks {
                 }
                 val callerPkg = extractPackageFromTelephonyArgs(chain.thisObject, chain.args, cfg, knownPkgIdx)
                 if (cfg.isTarget(callerPkg)) {
-                    return@Hooker false
+                    val retGuard = HookReturnGuards.resolveBooleanDenyValue(method.returnType)
+                    if (retGuard.handled) {
+                        return@Hooker retGuard.value
+                    }
                 }
                 chain.proceed()
             }))
@@ -1157,7 +1452,7 @@ object SystemServerHooks {
         if (dynamicInstaller != null) {
             val ssmClass = loadClassOrNull(classLoader, "com.android.server.SystemServiceManager")
             if (ssmClass != null) {
-                val startMethods = ssmClass.declaredMethods.filter { m ->
+                val startMethods = safeDeclaredMethods(ssmClass).filter { m ->
                     !Modifier.isAbstract(m.modifiers) && (
                         (m.name == "startServiceFromJar" && m.parameterCount == 2 &&
                             m.parameterTypes[0] == String::class.java && m.parameterTypes[1] == String::class.java) ||
@@ -1259,7 +1554,8 @@ object SystemServerHooks {
         seenMethods: MutableSet<Method>,
         logger: (Int, String, String) -> Unit
     ) {
-        val scanMethods = wifiClass.declaredMethods
+        val wifiDeclaredMethods = safeDeclaredMethods(wifiClass)
+        val scanMethods = wifiDeclaredMethods
             .filter { !Modifier.isAbstract(it.modifiers) && it.name == "getScanResults" }
         if (scanMethods.isEmpty()) metrics.skipped++
         scanMethods.forEach { method ->
@@ -1271,16 +1567,19 @@ object SystemServerHooks {
 
                 val callerPkg = extractPackageNameFromArgs(chain.thisObject, chain.args, cfg, knownPkgIdx)
                 if (cfg.isTarget(callerPkg)) {
-                    val coord = cfg.resolveCoord(callerPkg)
-                    logInterceptHit(logger, callerPkg, "Wifi.getScanResults", "wifi", coord.latitude, coord.longitude)
-                    return@Hooker emptyList<Any>()
+                    val retGuard = HookReturnGuards.resolveEmptyListOrSlice(method.returnType)
+                    if (retGuard.handled) {
+                        val coord = cfg.resolveCoord(callerPkg)
+                        logInterceptHit(logger, callerPkg, "Wifi.getScanResults", "wifi", coord.latitude, coord.longitude)
+                        return@Hooker retGuard.value
+                    }
                 }
                 chain.proceed()
             }))
             metrics.installed++
         }
 
-        val connMethods = wifiClass.declaredMethods
+        val connMethods = wifiDeclaredMethods
             .filter { !Modifier.isAbstract(it.modifiers) && it.name == "getConnectionInfo" }
         if (connMethods.isEmpty()) metrics.skipped++
         connMethods.forEach { method ->
@@ -1291,7 +1590,7 @@ object SystemServerHooks {
                 if (!cfg.enabled || !cfg.blockWifiScan) return@Hooker chain.proceed()
 
                 val callerPkg = extractPackageNameFromArgs(chain.thisObject, chain.args, cfg, knownPkgIdx)
-                if (cfg.isTarget(callerPkg)) {
+                if (cfg.isTarget(callerPkg) && HookReturnGuards.isWifiInfoReturnType(method.returnType)) {
                     val sanitized = createSanitizedWifiInfo(wifiClass.classLoader)
                     if (sanitized != null) {
                         val coord = cfg.resolveCoord(callerPkg)
@@ -1400,6 +1699,10 @@ object SystemServerHooks {
 
     private fun extractOuterLpm(registration: Any?): Any? {
         if (registration == null) return null
+        val fromGetOwner = runCatching {
+            findMethodInHierarchy(registration.javaClass, "getOwner")?.invoke(registration)
+        }.getOrNull()
+        if (fromGetOwner != null) return fromGetOwner
         return runCatching {
             val outerField = findFieldInHierarchy(registration.javaClass, "this$0") ?: return@runCatching null
             outerField.get(registration)
@@ -1437,9 +1740,12 @@ object SystemServerHooks {
         knownPkgArgIndex: Int = -1
     ): String? {
         var resolvedPkg: String? = null
-        // 1. CallerIdentity argument is authoritative
+        // 1. CallerIdentity argument is authoritative (never spoof in-process system_server callers)
         for (arg in args) {
             if (arg != null && arg.javaClass.name.endsWith("CallerIdentity")) {
+                if (isInProcessSystemServerIdentity(arg)) {
+                    return null
+                }
                 extractPackageFromCallerIdentity(arg)?.let {
                     resolvedPkg = it
                     break
@@ -1449,6 +1755,9 @@ object SystemServerHooks {
 
         // 2. Calling UID + PackageManager.getPackagesForUid(uid)
         if (resolvedPkg == null) {
+            if (Binder.getCallingPid() == myPidProvider()) {
+                return null
+            }
             val uid = Binder.getCallingUid()
             val uidPackages = getPackagesForUid(serviceInstance, uid)
             if (!uidPackages.isNullOrEmpty()) {
@@ -1605,7 +1914,7 @@ object SystemServerHooks {
         // Pass 1: exact parameter type match
         var cur: Class<*>? = clazz
         while (cur != null && cur != Any::class.java && found == null) {
-            cur.declaredMethods.firstOrNull { m ->
+            safeDeclaredMethods(cur).firstOrNull { m ->
                 m.name == name && m.parameterTypes.contentEquals(paramTypes)
             }?.let {
                 it.isAccessible = true
@@ -1617,7 +1926,7 @@ object SystemServerHooks {
         if (found == null && paramTypes.isNotEmpty()) {
             cur = clazz
             while (cur != null && cur != Any::class.java && found == null) {
-                cur.declaredMethods.firstOrNull { m ->
+                safeDeclaredMethods(cur).firstOrNull { m ->
                     m.name == name &&
                         m.parameterCount == paramTypes.size &&
                         m.parameterTypes.indices.all { idx -> m.parameterTypes[idx].isAssignableFrom(paramTypes[idx]) }
@@ -1646,7 +1955,7 @@ object SystemServerHooks {
         var found: Method? = null
         var cur: Class<*>? = clazz
         while (cur != null && cur != Any::class.java && found == null) {
-            cur.declaredMethods.firstOrNull { it.name == name && it.parameterCount == paramCount }?.let {
+            safeDeclaredMethods(cur).firstOrNull { it.name == name && it.parameterCount == paramCount }?.let {
                 it.isAccessible = true
                 found = it
             }
@@ -1655,6 +1964,18 @@ object SystemServerHooks {
 
         arityMethodCache[key] = found ?: NONE
         return found
+    }
+
+    private fun safeDeclaredMethods(clazz: Class<*>): List<Method> {
+        return runCatching { clazz.declaredMethods.asList() }.getOrDefault(emptyList())
+    }
+
+    private fun safeMethods(clazz: Class<*>): List<Method> {
+        return runCatching { clazz.methods.asList() }.getOrDefault(emptyList())
+    }
+
+    private fun safeDeclaredConstructors(clazz: Class<*>): List<Constructor<*>> {
+        return runCatching { clazz.declaredConstructors.asList() }.getOrDefault(emptyList())
     }
 
     private fun findFieldInHierarchy(clazz: Class<*>, name: String): Field? {

@@ -1,6 +1,7 @@
 package io.github.aeroloc.xposed.hook
 
 import android.content.SharedPreferences
+import android.os.Process
 import android.util.Log
 import java.util.Locale
 import io.github.aeroloc.xposed.data.ConfigKeys
@@ -9,6 +10,10 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import java.lang.reflect.Executable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Single libxposed API 102 entry class for AeroLoc.
@@ -23,16 +28,30 @@ class AeroLocModule : XposedModule() {
         private const val STATE_SYSTEM_CL = "system_class_loader"
         private const val STATE_PHONE_CL = "phone_class_loader"
         private const val STATE_LPM_INSTANCES = "lpm_instances"
+        private const val COLD_START_WATCHDOG_DELAY_MS = 6000L
     }
 
     private val configState = HookConfigState()
     private val activeHandles = ConcurrentHashMap<String, XposedInterface.HookHandle>()
+    private val systemInstallLock = Any()
 
     @Volatile
     private var processName: String = ""
 
     @Volatile
     private var isSystemServerProcess: Boolean = false
+
+    @Volatile
+    private var systemHooksInstalled: Boolean = false
+
+    @Volatile
+    private var moduleRetired: Boolean = false
+
+    @Volatile
+    private var watchdogExecutor: ScheduledExecutorService? = null
+
+    @Volatile
+    private var watchdogFuture: ScheduledFuture<*>? = null
 
     @Volatile
     private var systemClassLoader: ClassLoader? = null
@@ -49,28 +68,123 @@ class AeroLocModule : XposedModule() {
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         processName = param.processName
         isSystemServerProcess = param.isSystemServer
+        moduleRetired = false
         log(Log.INFO, TAG, "Loaded AeroLoc in process=$processName (systemServer=$isSystemServerProcess, api=$apiVersion)")
         attachRemotePreferences()
+
+        if (param.isSystemServer) {
+            val startElapsedMs = runCatching { Process.getStartElapsedRealtime() }.getOrDefault(0L)
+            if (HookConfigState.isSuspectedSoftReboot(startElapsedMs) && configState.rawEnabled) {
+                configState.armSoftRebootFuse(configState.currentRevision)
+                log(
+                    Log.WARN,
+                    TAG,
+                    "检测到 system_server 在开机 ${startElapsedMs}ms 后重启（疑似软重启恢复），" +
+                        "已自动临时挂起定位注入以防重启循环（rev=${configState.currentRevision}）；" +
+                        "在 AeroLoc 内切换一次开关或点击热重载即可重新激活。"
+                )
+            }
+            scheduleColdStartWatchdog()
+        }
     }
 
     override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
         isSystemServerProcess = true
-        systemClassLoader = param.classLoader
-        if (remotePrefs == null) {
-            attachRemotePreferences()
-        }
         log(Log.INFO, TAG, "onSystemServerStarting: installing framework-level hooks")
-        val specs = SystemServerHooks.buildSpecs(
-            classLoader = param.classLoader,
-            configState = configState,
-            dynamicInstaller = { dynamicSpecs ->
-                installSpecs(dynamicSpecs, existingHandles = emptyMap())
+        installSystemServerHooks(param.classLoader, allowDeopt = true)
+        shutdownWatchdog()
+    }
+
+    private fun installSystemServerHooks(classLoader: ClassLoader, allowDeopt: Boolean) {
+        synchronized(systemInstallLock) {
+            if (moduleRetired || systemHooksInstalled) return
+            systemClassLoader = classLoader
+            if (remotePrefs == null) {
+                attachRemotePreferences()
             }
-        ) { priority, tag, msg ->
-            log(priority, tag, msg)
+            val specs = SystemServerHooks.buildSpecs(
+                classLoader = classLoader,
+                configState = configState,
+                dynamicInstaller = { dynamicSpecs ->
+                    installSpecs(dynamicSpecs, existingHandles = emptyMap())
+                }
+            ) { priority, tag, msg ->
+                log(priority, tag, msg)
+            }
+            installSpecs(specs, existingHandles = emptyMap())
+            systemHooksInstalled = true
+
+            if (allowDeopt) {
+                val fwName = runCatching { frameworkName }.getOrNull()
+                val fwCode = runCatching { frameworkVersionCode }.getOrDefault(0L)
+                if (SystemServerHooks.shouldSkipDeoptimizeForFramework(fwName, fwCode)) {
+                    log(
+                        Log.INFO,
+                        TAG,
+                        "Skipping deoptimizeTargets on $fwName (versionCode=$fwCode < 3120) to avoid legacy LSPlant kAccMemorySharedMethod issue"
+                    )
+                } else {
+                    deoptimizeTargets(SystemServerHooks.collectDeoptimizeTargets(classLoader))
+                }
+            }
         }
-        installSpecs(specs, existingHandles = emptyMap())
-        deoptimizeTargets(SystemServerHooks.collectDeoptimizeTargets(param.classLoader))
+    }
+
+    private fun scheduleColdStartWatchdog() {
+        shutdownWatchdog()
+        val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "AeroLoc-ColdStartWatchdog").apply { isDaemon = true }
+        }
+        watchdogExecutor = executor
+        watchdogFuture = executor.schedule({
+            try {
+                if (moduleRetired || systemHooksInstalled) return@schedule
+                val recoveredCl = recoverServicesClassLoader()
+                if (recoveredCl == null) {
+                    log(
+                        Log.WARN,
+                        TAG,
+                        "onSystemServerStarting was not dispatched within ${COLD_START_WATCHDOG_DELAY_MS}ms; unable to recover services.jar ClassLoader"
+                    )
+                    return@schedule
+                }
+                if (!moduleRetired && !systemHooksInstalled) {
+                    installSystemServerHooks(recoveredCl, allowDeopt = false)
+                    log(
+                        Log.WARN,
+                        TAG,
+                        "onSystemServerStarting missed (Vector #1124); self-healed late hook installation via recovered services.jar ClassLoader (allowDeopt=false)"
+                    )
+                }
+            } catch (t: Throwable) {
+                runCatching { log(Log.ERROR, TAG, "Cold-start watchdog failed", t) }
+            } finally {
+                shutdownWatchdog()
+            }
+        }, COLD_START_WATCHDOG_DELAY_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun recoverServicesClassLoader(): ClassLoader? {
+        return runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val candidateCl = getService.invoke(null, "location")?.javaClass?.classLoader
+                ?: getService.invoke(null, "activity")?.javaClass?.classLoader
+                ?: return@runCatching null
+            Class.forName(
+                "com.android.server.location.provider.LocationProviderManager",
+                false,
+                candidateCl
+            )
+            candidateCl
+        }.getOrNull()
+    }
+
+    private fun shutdownWatchdog() {
+        runCatching { watchdogFuture?.cancel(false) }
+        watchdogFuture = null
+        runCatching { watchdogExecutor?.shutdownNow() }
+        watchdogExecutor = null
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
@@ -94,6 +208,8 @@ class AeroLocModule : XposedModule() {
      */
     override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
         log(Log.INFO, TAG, "onHotReloading: preparing retirement for process=$processName")
+        moduleRetired = true
+        shutdownWatchdog()
         val lpmRefs = if (isSystemServerProcess) {
             SystemServerHooks.exportFrameworkRefs()
         } else {
@@ -129,6 +245,7 @@ class AeroLocModule : XposedModule() {
     override fun onHotReloaded(param: XposedModuleInterface.HotReloadedParam) {
         processName = param.processName
         isSystemServerProcess = param.isSystemServer
+        moduleRetired = false
         log(Log.INFO, TAG, "onHotReloaded: restoring state in process=$processName, oldHandles=${param.oldHookHandles.size}")
 
         val saved = param.savedInstanceState as? Map<*, *>
@@ -136,6 +253,10 @@ class AeroLocModule : XposedModule() {
             systemClassLoader = saved[STATE_SYSTEM_CL] as? ClassLoader
             phoneClassLoader = saved[STATE_PHONE_CL] as? ClassLoader
             configState.restoreFromNeutralMap(saved)
+        }
+        if (configState.isSoftRebootFuseTripped) {
+            configState.clearSoftRebootFuse()
+            log(Log.INFO, TAG, "onHotReloaded cleared soft-reboot fuse and restored location spoofing")
         }
 
         val fallbackCl = param.oldHookHandles.firstOrNull()?.executable?.declaringClass?.classLoader
@@ -199,7 +320,7 @@ class AeroLocModule : XposedModule() {
         }
 
         if (isSystemServerProcess && sysCl != null) {
-            deoptimizeTargets(SystemServerHooks.collectDeoptimizeTargets(sysCl))
+            systemHooksInstalled = true
             val savedLpms = saved?.get(STATE_LPM_INSTANCES) as? List<*>
             if (!savedLpms.isNullOrEmpty()) {
                 SystemServerHooks.rebuildTrackedRegistrations(savedLpms, sysCl) { priority, tag, msg ->

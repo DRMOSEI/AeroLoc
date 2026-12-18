@@ -43,8 +43,10 @@ object PhoneHooks {
             return specs
         }
 
-        // 1. Hook getAllCellInfo(...) -> return emptyList() for targeted apps
-        pimClass.declaredMethods
+        val declaredMethods = safeDeclaredMethods(pimClass)
+
+        // 1. Hook getAllCellInfo(...) -> return emptyList() or empty ParceledListSlice for targeted apps
+        declaredMethods
             .filter { !Modifier.isAbstract(it.modifiers) && it.name == "getAllCellInfo" }
             .forEach { method ->
                 val knownPkgIdx = method.parameterTypes.indexOfFirst { it == String::class.java }
@@ -54,14 +56,17 @@ object PhoneHooks {
 
                     val callerPkg = resolveCallerPackage(chain.thisObject, chain.args, cfg, knownPkgIdx)
                     if (cfg.isTarget(callerPkg)) {
-                        return@Hooker Collections.emptyList<Any>()
+                        val retGuard = HookReturnGuards.resolveEmptyListOrSlice(method.returnType)
+                        if (retGuard.handled) {
+                            return@Hooker retGuard.value
+                        }
                     }
                     chain.proceed()
                 }))
             }
 
-        // 2. Hook getCellLocation(...) -> return null for targeted apps
-        pimClass.declaredMethods
+        // 2. Hook getCellLocation(...) -> return null for targeted apps (only when returnType is nullable object)
+        declaredMethods
             .filter { !Modifier.isAbstract(it.modifiers) && it.name == "getCellLocation" }
             .forEach { method ->
                 val knownPkgIdx = method.parameterTypes.indexOfFirst { it == String::class.java }
@@ -70,7 +75,7 @@ object PhoneHooks {
                     if (!cfg.enabled || !cfg.blockCellInfo) return@Hooker chain.proceed()
 
                     val callerPkg = resolveCallerPackage(chain.thisObject, chain.args, cfg, knownPkgIdx)
-                    if (cfg.isTarget(callerPkg)) {
+                    if (cfg.isTarget(callerPkg) && HookReturnGuards.isNullableObjectReturnType(method.returnType)) {
                         return@Hooker null
                     }
                     chain.proceed()
@@ -78,8 +83,8 @@ object PhoneHooks {
             }
 
         // 3. Hook requestCellInfoUpdate(...) -> invoke ICellInfoCallback.onCellInfo(emptyList) for targeted apps;
-        //    if callback invocation fails, log a warning and fall back to chain.proceed() so caller never hangs.
-        pimClass.declaredMethods
+        //    if callback invocation fails or return type is unsupported, fall back to chain.proceed() so caller never hangs.
+        declaredMethods
             .filter { !Modifier.isAbstract(it.modifiers) && it.name == "requestCellInfoUpdate" }
             .forEach { method ->
                 val knownPkgIdx = method.parameterTypes.indexOfFirst { it == String::class.java }
@@ -89,14 +94,17 @@ object PhoneHooks {
 
                     val callerPkg = resolveCallerPackage(chain.thisObject, chain.args, cfg, knownPkgIdx)
                     if (cfg.isTarget(callerPkg)) {
-                        if (invokeEmptyCellInfoCallback(chain.args)) {
-                            return@Hooker null
+                        val retGuard = HookReturnGuards.resolveSuccessSuppressValue(method.returnType)
+                        if (retGuard.handled) {
+                            if (invokeEmptyCellInfoCallback(chain.args)) {
+                                return@Hooker retGuard.value
+                            }
+                            logger(
+                                Log.WARN,
+                                TAG,
+                                "requestCellInfoUpdate: could not invoke ICellInfoCallback.onCellInfo(List) for $callerPkg; falling back to chain.proceed()"
+                            )
                         }
-                        logger(
-                            Log.WARN,
-                            TAG,
-                            "requestCellInfoUpdate: could not invoke ICellInfoCallback.onCellInfo(List) for $callerPkg; falling back to chain.proceed()"
-                        )
                     }
                     chain.proceed()
                 }))
@@ -126,7 +134,7 @@ object PhoneHooks {
         for (arg in args) {
             if (arg == null) continue
             val onCellInfoMethod = findMethodInHierarchy(arg.javaClass, "onCellInfo", List::class.java)
-                ?: arg.javaClass.methods.firstOrNull { m ->
+                ?: safeMethods(arg.javaClass).firstOrNull { m ->
                     m.name == "onCellInfo" &&
                         m.parameterCount == 1 &&
                         m.parameterTypes[0] == List::class.java
@@ -208,7 +216,7 @@ object PhoneHooks {
         var found: Method? = null
         var cur: Class<*>? = clazz
         while (cur != null && cur != Any::class.java && found == null) {
-            cur.declaredMethods.firstOrNull { m ->
+            safeDeclaredMethods(cur).firstOrNull { m ->
                 m.name == name && m.parameterTypes.contentEquals(paramTypes)
             }?.let {
                 it.isAccessible = true
@@ -219,6 +227,14 @@ object PhoneHooks {
 
         methodCache[key] = found ?: NONE
         return found
+    }
+
+    private fun safeDeclaredMethods(clazz: Class<*>): List<Method> {
+        return runCatching { clazz.declaredMethods.asList() }.getOrDefault(emptyList())
+    }
+
+    private fun safeMethods(clazz: Class<*>): List<Method> {
+        return runCatching { clazz.methods.asList() }.getOrDefault(emptyList())
     }
 
     private fun findFieldInHierarchy(clazz: Class<*>, name: String): Field? {

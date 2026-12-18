@@ -144,8 +144,9 @@ object LocationSynthesizer {
 
         return runCatching {
             val lrClass = Class.forName("android.location.LocationResult", false, classLoader)
+            val declaredMethods = runCatching { lrClass.declaredMethods.asList() }.getOrDefault(emptyList())
             // Prefer LocationResult.create(List<Location>)
-            val createList = lrClass.declaredMethods.firstOrNull { m ->
+            val createList = declaredMethods.firstOrNull { m ->
                 m.name == "create" && m.parameterCount == 1 && List::class.java.isAssignableFrom(m.parameterTypes[0])
             }
             if (createList != null) {
@@ -153,7 +154,7 @@ object LocationSynthesizer {
                 return@runCatching createList.invoke(null, listOf(spoofed))
             }
             // Fallback: LocationResult.create(Location...) or wrap(Location...)
-            val createArray = lrClass.declaredMethods.firstOrNull { m ->
+            val createArray = declaredMethods.firstOrNull { m ->
                 (m.name == "create" || m.name == "wrap") &&
                     m.parameterCount == 1 &&
                     m.parameterTypes[0].isArray &&
@@ -170,13 +171,14 @@ object LocationSynthesizer {
     private fun extractFirstLocation(locationResult: Any?): Location? {
         if (locationResult == null) return null
         return runCatching {
-            val getLast = locationResult.javaClass.methods.firstOrNull {
+            val methods = runCatching { locationResult.javaClass.methods.asList() }.getOrDefault(emptyList())
+            val getLast = methods.firstOrNull {
                 it.name == "getLastLocation" && it.parameterCount == 0
             }
             if (getLast != null) {
                 return@runCatching getLast.invoke(locationResult) as? Location
             }
-            val getMethod = locationResult.javaClass.methods.firstOrNull {
+            val getMethod = methods.firstOrNull {
                 it.name == "get" && it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
             }
             getMethod?.invoke(locationResult, 0) as? Location
