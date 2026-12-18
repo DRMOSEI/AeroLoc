@@ -2,7 +2,7 @@
 
 <p align="center">
 <b>基于 libxposed API 102 的系统级虚拟定位模块</b><br/>
-零注入目标应用 · 原子热重载 · SELinux Enforcing 安全 · COUI 原生界面
+零注入目标应用 · 不修改SELinux · COUI 原生界面
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
 <img src="https://img.shields.io/badge/UI-COUI--Kit%2017-007AFF" alt="COUI-Kit"/>
 </p>
 
-**AeroLoc** 是一款专为现代 **libxposed API 102** 打造的 Android 框架层虚拟定位模块。与传统直接向目标 App 注入代码的方案不同，AeroLoc 仅在 `system_server` 与 `com.android.phone` 中完成定位拦截与反纠偏，**不向任何第三方目标应用注入代码**，在保持 `SELinux Enforcing` 的同时支持按应用分流、独立坐标覆盖、悬浮摇杆、轨迹模拟与免重启原子热重载。
+**AeroLoc** 是一款专为现代 **libxposed API 102** 打造的 Android 框架层虚拟定位模块。与传统直接向目标 App 注入代码的方案不同，AeroLoc 仅在 `system_server` 与 `com.android.phone` 中完成定位拦截与反纠偏，**不向任何第三方目标应用注入代码**，在保持了 `SELinux Enforcing` 的同时支持按应用分流、独立坐标覆盖、悬浮摇杆、轨迹模拟并支持热重载。
 
 ## 核心特性
 
