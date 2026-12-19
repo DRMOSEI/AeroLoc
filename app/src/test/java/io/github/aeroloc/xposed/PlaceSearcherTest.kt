@@ -1,0 +1,99 @@
+package io.github.aeroloc.xposed
+
+import io.github.aeroloc.xposed.model.CoordTransform
+import io.github.aeroloc.xposed.model.PlaceSearchResult
+import io.github.aeroloc.xposed.model.PlaceSearcher
+import io.github.aeroloc.xposed.model.SearchProvider
+import io.github.aeroloc.xposed.model.SearchSource
+import io.github.aeroloc.xposed.model.TileProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PlaceSearcherTest {
+
+    @Test
+    fun resolveSource_prefersTileProviderThenDefaultFallback() {
+        assertEquals(
+            SearchSource.AMAP,
+            PlaceSearcher.resolveSource(
+                TileProvider.AMAP_STANDARD,
+                SearchProvider.TENCENT,
+                amapKey = "amap-key",
+                tencentKey = "tencent-key"
+            )
+        )
+        assertEquals(
+            SearchSource.TENCENT,
+            PlaceSearcher.resolveSource(
+                TileProvider.AMAP_STANDARD,
+                SearchProvider.TENCENT,
+                amapKey = "",
+                tencentKey = "tencent-key"
+            )
+        )
+        assertEquals(
+            SearchSource.NOMINATIM,
+            PlaceSearcher.resolveSource(
+                TileProvider.OSM_STANDARD,
+                SearchProvider.TENCENT,
+                amapKey = "amap-key",
+                tencentKey = "tencent-key"
+            )
+        )
+    }
+
+    @Test
+    fun parseTencentResponse_convertsGcj02ToWgs84() {
+        val json = """
+            {"status":0,"message":"Success","data":[
+              {"title":"天安门","address":"北京市东城区","location":{"lat":39.908722,"lng":116.397499}}
+            ]}
+        """.trimIndent()
+        val result = PlaceSearcher.parseTencentSearchResponse(json)
+        assertTrue(result is PlaceSearchResult.Success)
+        val item = (result as PlaceSearchResult.Success).items.single()
+        val expected = CoordTransform.gcj02ToWgs84(39.908722, 116.397499)
+        assertEquals(expected.lat, item.lat, 1e-9)
+        assertEquals(expected.lng, item.lng, 1e-9)
+        assertTrue(item.displayName.contains("天安门"))
+    }
+
+    @Test
+    fun parseAmapResponse_parsesAndConvertsGcj02ToWgs84() {
+        val json = """
+            {"status":"1","info":"OK","pois":[
+              {"name":"故宫","address":"北京市东城区景山前街4号","location":"116.397026,39.918058"}
+            ]}
+        """.trimIndent()
+        val result = PlaceSearcher.parseAmapSearchResponse(json)
+        assertTrue(result is PlaceSearchResult.Success)
+        val item = (result as PlaceSearchResult.Success).items.single()
+        val expected = CoordTransform.gcj02ToWgs84(39.918058, 116.397026)
+        assertEquals(expected.lat, item.lat, 1e-9)
+        assertEquals(expected.lng, item.lng, 1e-9)
+    }
+
+    @Test
+    fun parseErrors_returnReadableMessages() {
+        val tencent = PlaceSearcher.parseTencentSearchResponse("""{"status":110,"message":"bad key"}""")
+        assertTrue(tencent is PlaceSearchResult.Error)
+        assertTrue((tencent as PlaceSearchResult.Error).message.contains("Key"))
+
+        val amap = PlaceSearcher.parseAmapSearchResponse("""{"status":"0","info":"INVALID_USER_KEY"}""")
+        assertTrue(amap is PlaceSearchResult.Error)
+        assertTrue((amap as PlaceSearchResult.Error).message.contains("Key"))
+    }
+
+    @Test
+    fun buildSearchUrls_includeExpectedEndpointsAndEncodedQuery() {
+        val tencent = PlaceSearcher.buildTencentSearchUrl("咖啡", "k", 39.9042, 116.4074)
+        assertTrue(tencent.startsWith("https://apis.map.qq.com/ws/place/v1/search?"))
+        assertTrue(tencent.contains("keyword=%E5%92%96%E5%95%A1"))
+        assertTrue(tencent.contains("boundary=nearby"))
+
+        val amap = PlaceSearcher.buildAmapSearchUrl("咖啡", "k", 39.9042, 116.4074)
+        assertTrue(amap.startsWith("https://restapi.amap.com/v3/place/text?"))
+        assertTrue(amap.contains("keywords=%E5%92%96%E5%95%A1"))
+    }
+}
