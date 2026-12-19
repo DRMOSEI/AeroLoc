@@ -44,6 +44,15 @@ class PlaceSearcherTest {
     }
 
     @Test
+    fun missingKeyMessage_onlyReportsMissingKey() {
+        assertEquals(null, PlaceSearcher.missingKeyMessage(SearchSource.TENCENT, "", "tencent-key"))
+        assertEquals(null, PlaceSearcher.missingKeyMessage(SearchSource.AMAP, "amap-key", ""))
+        assertEquals(null, PlaceSearcher.missingKeyMessage(SearchSource.NOMINATIM, "", ""))
+        assertTrue(PlaceSearcher.missingKeyMessage(SearchSource.TENCENT, "amap-key", "").orEmpty().contains("腾讯"))
+        assertTrue(PlaceSearcher.missingKeyMessage(SearchSource.AMAP, "", "tencent-key").orEmpty().contains("高德"))
+    }
+
+    @Test
     fun parseTencentResponse_convertsGcj02ToWgs84() {
         val json = """
             {"status":0,"message":"Success","data":[

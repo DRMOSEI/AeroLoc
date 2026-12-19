@@ -66,7 +66,13 @@ object PlaceSearcher {
         }
     }
 
-    fun missingKeyMessage(source: SearchSource): String? {
+    fun missingKeyMessage(source: SearchSource, amapKey: String, tencentKey: String): String? {
+        val hasKey = when (source) {
+            SearchSource.AMAP -> amapKey.isNotBlank()
+            SearchSource.TENCENT -> tencentKey.isNotBlank()
+            SearchSource.NOMINATIM -> true
+        }
+        if (hasKey) return null
         return when (source) {
             SearchSource.AMAP -> "请先在「引擎」页填写高德地图 Key 后再搜索"
             SearchSource.TENCENT -> "请先在「引擎」页填写腾讯地图 Key 后再搜索"
@@ -218,7 +224,9 @@ object PlaceSearcher {
         nearLng: Double
     ): PlaceSearchResult = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext PlaceSearchResult.Success(emptyList())
-        missingKeyMessage(source)?.let { return@withContext PlaceSearchResult.Error(it) }
+        missingKeyMessage(source, amapKey, tencentKey)?.let {
+            return@withContext PlaceSearchResult.Error(it)
+        }
 
         val now = System.currentTimeMillis()
         while (true) {
