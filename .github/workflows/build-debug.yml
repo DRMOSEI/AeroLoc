@@ -5,6 +5,12 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "跳过单元测试（仅构建 Debug APK）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -42,7 +48,12 @@ jobs:
       - name: Unit tests and debug build
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug
+          if [ "${{ inputs.skip_tests }}" = "true" ]; then
+            echo "skip_tests=true, 跳过单元测试"
+            ./gradlew :app:assembleDebug
+          else
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug
+          fi
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
