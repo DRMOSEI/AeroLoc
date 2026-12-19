@@ -8,6 +8,8 @@ import android.os.CancellationSignal
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
 /**
@@ -23,7 +25,8 @@ object RealLocationFetcher {
         val provider: String
     )
 
-    private const val PROVIDER_TIMEOUT_MS = 7_000L
+    private const val CURRENT_FIX_TIMEOUT_MS = 8_000L
+    private const val FRESH_LAST_KNOWN_MS = 30_000L
     private val CANDIDATE_PROVIDERS = listOf(
         LocationManager.FUSED_PROVIDER,
         LocationManager.NETWORK_PROVIDER,
@@ -44,48 +47,76 @@ object RealLocationFetcher {
             return Result.failure(IllegalStateException("系统定位已关闭，请先在系统设置中开启位置信息"))
         }
 
-        for (provider in enabledProviders) {
-            val fix = requestSingleFix(context, lm, provider)
-            if (fix != null) return Result.success(fix)
-        }
-
-        val lastFix = enabledProviders
+        val lastKnown = enabledProviders
             .mapNotNull { provider ->
                 runCatching { lm.getLastKnownLocation(provider) }.getOrNull()
             }
+            .filter { it.toRealFix() != null }
             .maxByOrNull { it.time }
-            ?.toRealFix()
-        return if (lastFix != null) {
-            Result.success(lastFix)
+
+        // Return a recent cached fix immediately instead of waiting for a fresh provider callback.
+        val nowMs = System.currentTimeMillis()
+        if (lastKnown != null && nowMs - lastKnown.time in 0..FRESH_LAST_KNOWN_MS) {
+            lastKnown.toRealFix()?.let { return Result.success(it) }
+        }
+
+        // Query all enabled providers concurrently and take the first valid fix.
+        val freshFix = requestFirstFix(context, lm, enabledProviders)
+        if (freshFix != null) return Result.success(freshFix)
+
+        val fallback = lastKnown?.toRealFix()
+        return if (fallback != null) {
+            Result.success(fallback)
         } else {
             Result.failure(IllegalStateException("暂时无法获取真实位置，请稍后重试"))
         }
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun requestSingleFix(
+    private suspend fun requestFirstFix(
         context: Context,
         lm: LocationManager,
-        provider: String
+        providers: List<String>
     ): RealLocationFix? {
-        return withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+        return withTimeoutOrNull(CURRENT_FIX_TIMEOUT_MS) {
             suspendCancellableCoroutine<RealLocationFix?> { cont ->
-                val signal = CancellationSignal()
-                cont.invokeOnCancellation { signal.cancel() }
-                try {
-                    lm.getCurrentLocation(
-                        provider,
-                        signal,
-                        ContextCompat.getMainExecutor(context)
-                    ) { location ->
-                        if (cont.isActive) {
-                            cont.resume(location?.toRealFix())
+                val signals = providers.map { CancellationSignal() }
+                val resumed = AtomicBoolean(false)
+                val remaining = AtomicInteger(providers.size)
+
+                fun cancelAll() {
+                    signals.forEach { signal -> runCatching { signal.cancel() } }
+                }
+
+                fun finish(result: RealLocationFix?) {
+                    if (resumed.compareAndSet(false, true)) {
+                        cancelAll()
+                        if (cont.isActive) cont.resume(result)
+                    }
+                }
+
+                cont.invokeOnCancellation { cancelAll() }
+
+                providers.forEachIndexed { index, provider ->
+                    if (resumed.get()) return@forEachIndexed
+                    val onResult: (Location?) -> Unit = { location ->
+                        val fix = location?.toRealFix()
+                        if (fix != null) {
+                            finish(fix)
+                        } else if (remaining.decrementAndGet() == 0) {
+                            finish(null)
                         }
                     }
-                } catch (err: SecurityException) {
-                    if (cont.isActive) cont.resume(null)
-                } catch (err: Throwable) {
-                    if (cont.isActive) cont.resume(null)
+                    try {
+                        lm.getCurrentLocation(
+                            provider,
+                            signals[index],
+                            ContextCompat.getMainExecutor(context),
+                            onResult
+                        )
+                    } catch (err: Throwable) {
+                        onResult(null)
+                    }
                 }
             }
         }
