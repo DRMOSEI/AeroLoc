@@ -9,8 +9,6 @@ enum class CoordSystem(val label: String) {
 
 enum class TileProvider(val id: String, val label: String, val usesGcj02: Boolean) {
     AMAP_STANDARD("amap", "高德地图 (GCJ-02)", true),
-    CARTO_VOYAGER("carto_voyager", "Carto Voyager", false),
-    CARTO_DARK("carto_dark", "Carto Dark", false),
     OSM_STANDARD("osm", "OpenStreetMap", false)
 }
 

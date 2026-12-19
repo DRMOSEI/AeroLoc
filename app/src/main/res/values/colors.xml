@@ -4,4 +4,5 @@
     <color name="coui_black">#FF000000</color>
     <color name="coui_blue_light">#FF007AFF</color>
     <color name="coui_blue_dark">#FF2B8EFF</color>
+    <color name="ic_launcher_bg">#FF1E73E8</color>
 </resources>

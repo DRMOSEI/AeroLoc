@@ -16,9 +16,13 @@ import androidx.compose.material3.NavigationBar as M3NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
 import com.itos.coui.effect.CouiFloatingRenderer
 import com.itos.coui.navigation.CouiNavigationItem
 import com.itos.coui.navigation.NavigationBar as CouiNavigationBar
@@ -58,6 +62,9 @@ fun AeroLocBottomBar(
                 }
             }
             CouiNavigationBar(
+                modifier = Modifier
+                    .padding(bottom = 6.dp)
+                    .scale(1.12f),
                 items = couiItems,
                 selectedIndex = selectedIndex,
                 onSelection = { idx ->

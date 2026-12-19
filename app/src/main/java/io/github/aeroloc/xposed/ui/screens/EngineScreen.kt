@@ -15,7 +15,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -104,7 +103,7 @@ fun EngineScreen(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 系统级 Hook ${if (status.hasSystemCap) "就绪" else "未知"} · 远程配置 ${if (status.hasRemoteCap) "就绪" else "未知"}",
+                text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 远程配置 ${if (status.hasRemoteCap) "就绪" else "未知"}",
                 style = TabularCompactStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -182,7 +181,6 @@ fun EngineScreen(
         // 2. Live Hooked Targets (getRunningTargets)
         CouiGroup(
             title = "运行中的 Hook 目标进程 (${status.runningTargets.size})",
-            footer = "基于 libxposed API 102 getRunningTargets() 与 HookHandle.replaceHook() 实现免重启原子热重载。",
             colors = pageColors
         ) {
             if (status.runningTargets.isEmpty()) {
@@ -190,37 +188,20 @@ fun EngineScreen(
                     title = { Text("暂无活跃的框架进程", color = pageColors.summary) },
                     summary = {
                         Text(
-                            "激活模块并重启系统后，此处将显示 system_server 与 com.android.phone 的实时加载状态。",
+                            "激活模块并重启系统后，此处将显示 system 与 com.android.phone。",
                             color = pageColors.summary
                         )
                     }
                 )
             } else {
                 status.runningTargets.forEachIndexed { idx, target ->
-                    val stateColor = when (target.stateName) {
-                        "UP_TO_DATE" -> AtmosphericTokens.statusSuccess(isDark)
-                        "STALE", "RELOADING" -> AtmosphericTokens.statusWarning(isDark)
-                        else -> AtmosphericTokens.statusError(isDark)
-                    }
                     CouiItem(
                         title = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = target.processName,
-                                    color = pageColors.title,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                StatusPill(text = target.stateName, dotColor = stateColor)
-                            }
-                        },
-                        summary = {
                             Text(
-                                text = "PID ${target.pid} · UID ${target.uid} · Loaded v${target.loadedVersionCode}",
-                                style = TabularCompactStyle,
-                                color = pageColors.summary
+                                text = target.processName,
+                                color = pageColors.title,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         },
                         trailing = {
@@ -268,54 +249,11 @@ fun EngineScreen(
             )
         }
 
-        // 4. Scope & Architecture Guide
+        // 4. Active Scope Only
         CouiGroup(
-            title = "作用域与 SELinux Enforcing 架构说明",
+            title = "生效作用域",
             colors = pageColors
         ) {
-            CouiItem(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.Shield,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Text("仅勾选系统框架与电话服务", color = pageColors.title)
-                    }
-                },
-                summary = {
-                    Text(
-                        "推荐作用域: system (系统框架，必选) + com.android.phone (基站反纠偏)。严禁在 LSPosed 中勾选第三方目标应用，避免触发应用内反调试/Hook 检测。",
-                        color = pageColors.summary
-                    )
-                }
-            )
-            CouiDivider()
-            CouiItem(
-                title = { Text("零文件权限妥协 · SELinux Enforcing 安全", color = pageColors.title) },
-                summary = {
-                    Text(
-                        "所有坐标与分流规则均通过 libxposed RemotePreferences 内存通道实时同步至 system_server，不关闭 SELinux，不写入 /data/local/tmp，不修改全局文件权限。",
-                        color = pageColors.summary
-                    )
-                }
-            )
-            CouiDivider()
-            CouiItem(
-                title = { Text("共享 UID 与 GMS 合并请求边界说明", color = pageColors.title) },
-                summary = {
-                    Text(
-                        "在零应用注入架构下，若多个应用共享同一 sharedUserId 且未传递显式 callingPackage，或 GMS FusedLocationProvider 将多个客户端合并到单一 WorkSource 批处理请求中，system_server 侧无法在不注入客户端进程的前提下将它们完全隔离。",
-                        color = pageColors.summary
-                    )
-                }
-            )
-            CouiDivider()
             CouiItem(
                 title = { Text("当前生效作用域", color = pageColors.title) },
                 summary = {

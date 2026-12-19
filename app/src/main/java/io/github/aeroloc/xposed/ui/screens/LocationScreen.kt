@@ -412,8 +412,6 @@ fun LocationScreen(
                 modifier = Modifier.fillMaxWidth(),
                 labels = TileProvider.entries.map {
                     when (it) {
-                        TileProvider.CARTO_VOYAGER -> "Voyager"
-                        TileProvider.CARTO_DARK -> "暗夜"
                         TileProvider.OSM_STANDARD -> "OSM"
                         TileProvider.AMAP_STANDARD -> "高德"
                     }

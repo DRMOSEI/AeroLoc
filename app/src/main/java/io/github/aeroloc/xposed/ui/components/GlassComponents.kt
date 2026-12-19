@@ -295,11 +295,7 @@ fun MapPickerWebView(
     var loadError by remember { mutableStateOf(false) }
     var tileError by remember { mutableStateOf(false) }
 
-    val effectiveTile = if (tileProvider == TileProvider.CARTO_VOYAGER && isDark) {
-        TileProvider.CARTO_DARK
-    } else {
-        tileProvider
-    }
+    val effectiveTile = tileProvider
 
     val safeLat = CoordValidator.sanitizeLat(latitudeWgs84)
     val safeLng = CoordValidator.sanitizeLng(longitudeWgs84)
@@ -552,29 +548,24 @@ fun MapPickerWebView(
 
 private fun buildLeafletHtml(tileProvider: TileProvider, isDark: Boolean): String {
     val tileUrl = when (tileProvider) {
-        TileProvider.CARTO_VOYAGER -> "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
-        TileProvider.CARTO_DARK -> "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
         TileProvider.OSM_STANDARD -> "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
         TileProvider.AMAP_STANDARD -> "https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"
     }
     val subdomains = when (tileProvider) {
         TileProvider.AMAP_STANDARD -> "['1','2','3','4']"
         TileProvider.OSM_STANDARD -> "[]"
-        else -> "['a','b','c','d']"
     }
     val attribution = when (tileProvider) {
-        TileProvider.CARTO_VOYAGER, TileProvider.CARTO_DARK -> "© OpenStreetMap contributors · © CARTO"
         TileProvider.OSM_STANDARD -> "© OpenStreetMap contributors"
         TileProvider.AMAP_STANDARD -> "© AutoNavi / 高德地图"
     }
     val isGcj = tileProvider.usesGcj02
-    val isDarkTile = tileProvider == TileProvider.CARTO_DARK
-    val bgHex = if (isDarkTile) "#161618" else "#F8F9FB"
-    val offlineTextHex = if (isDarkTile) "#949BA3" else "#666C73"
+    val bgHex = if (isDark) "#161618" else "#F8F9FB"
+    val offlineTextHex = if (isDark) "#949BA3" else "#666C73"
     val accentHex = if (isDark) "#2B8EFF" else "#007AFF"
     val waypointHex = if (isDark) "#FBBF24" else "#D97706"
-    val gridLineColor = if (isDarkTile) "rgba(255,255,255,0.08)" else "rgba(0,122,255,0.10)"
-    val gridLabelColor = if (isDarkTile) "rgba(255,255,255,0.34)" else "rgba(0,122,255,0.42)"
+    val gridLineColor = if (isDark) "rgba(255,255,255,0.08)" else "rgba(0,122,255,0.10)"
+    val gridLabelColor = if (isDark) "rgba(255,255,255,0.34)" else "rgba(0,122,255,0.42)"
 
     return """
 <!DOCTYPE html>
@@ -582,7 +573,7 @@ private fun buildLeafletHtml(tileProvider: TileProvider, isDark: Boolean): Strin
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://appassets.androidplatform.net; img-src 'self' data: blob: https://*.is.autonavi.com https://*.openstreetmap.org https://tile.openstreetmap.org https://*.basemaps.cartocdn.com; style-src 'self' 'unsafe-inline' https://appassets.androidplatform.net; script-src 'self' 'unsafe-inline' https://appassets.androidplatform.net;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://appassets.androidplatform.net; img-src 'self' data: blob: https://*.is.autonavi.com https://*.openstreetmap.org https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline' https://appassets.androidplatform.net; script-src 'self' 'unsafe-inline' https://appassets.androidplatform.net;">
 <link rel="stylesheet" href="https://appassets.androidplatform.net/assets/leaflet/leaflet.min.css"/>
 <script src="https://appassets.androidplatform.net/assets/leaflet/leaflet.min.js"></script>
 <style>

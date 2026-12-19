@@ -210,14 +210,14 @@ fun AppsScreen(
         item(key = "anti_correction") {
             CouiGroup(
                 title = "系统级反纠偏开关",
-                footer = "仅在 system_server 与 com.android.phone 中按调用方包名过滤，完全不注入目标应用进程。",
+                footer = "仅在系统层按调用方包名过滤，不注入目标应用。",
                 colors = pageColors
             ) {
                 CouiItem(
                     title = { Text("基站定位反纠偏", color = pageColors.title) },
                     summary = {
                         Text(
-                            "拦截 PhoneInterfaceManager.getAllCellInfo 与 TelephonyRegistry 基站广播",
+                            "拦截基站广播",
                             color = pageColors.summary
                         )
                     },
@@ -235,7 +235,7 @@ fun AppsScreen(
                     title = { Text("Wi-Fi 扫描与连接过滤", color = pageColors.title) },
                     summary = {
                         Text(
-                            "拦截 WifiServiceImpl.getScanResults 与 getConnectionInfo，防止通过周边或当前路由器 BSSID 反推真实位置",
+                            "防止通过周边或当前路由器 BSSID 反推真实位置",
                             color = pageColors.summary
                         )
                     },
@@ -253,7 +253,7 @@ fun AppsScreen(
                     title = { Text("GNSS / NMEA / 卫星状态过滤", color = pageColors.title) },
                     summary = {
                         Text(
-                            "按调用方过滤 GnssNmea / GnssStatus / GnssMeasurements，防止原始坐标与真实星历泄露",
+                            "防止原始坐标与真实星历泄露",
                             color = pageColors.summary
                         )
                     },
@@ -271,7 +271,7 @@ fun AppsScreen(
                     title = { Text("拟真 GNSS 微扰动", color = pageColors.title) },
                     summary = {
                         Text(
-                            "叠加 ±1.5m 自然漂移（1.5 秒时间桶平滑缓存），避免坐标完全静止触发风控",
+                            "叠加 ±1.5m 自然漂移，避免坐标完全静止触发风控",
                             color = pageColors.summary
                         )
                     },
@@ -289,7 +289,7 @@ fun AppsScreen(
                     title = { Text("融合定位穿透 (GMS / 系统 NLP)", color = pageColors.title) },
                     summary = {
                         Text(
-                            "不 Hook 目标应用时，同步伪装 GMS 与系统网络定位服务的定位、基站与 Wi-Fi 数据",
+                            "同步伪装 GMS 与系统网络定位数据",
                             color = pageColors.summary
                         )
                     },
