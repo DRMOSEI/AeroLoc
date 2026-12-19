@@ -145,6 +145,8 @@ keyPassword=your-key-password
 
 * `INTERNET` / `ACCESS_NETWORK_STATE`：仅用于地图选点器加载高德 / 腾讯 / OpenStreetMap 瓦片及高德 / 腾讯 / Nominatim 地点搜索。
 
+* `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`：仅在手动点击地图下方「真实位置」按钮时单次读取本机真实位置，不上传、不持续追踪。
+
 ## 致谢与合规声明
 
 * [libxposed/api](https://github.com/libxposed/api) & [libxposed/service](https://github.com/libxposed/service) — 现代 Xposed API 102 与热重载基础设施

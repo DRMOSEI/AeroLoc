@@ -197,6 +197,22 @@ private fun formatWaypointsJs(waypoints: List<RouteWaypoint>, usesGcj02: Boolean
     }
 }
 
+class MapZoomController {
+    private var webView: WebView? = null
+
+    internal fun attach(view: WebView?) {
+        webView = view
+    }
+
+    fun zoomIn() {
+        webView?.evaluateJavascript("if(window.zoomIn){window.zoomIn();}", null)
+    }
+
+    fun zoomOut() {
+        webView?.evaluateJavascript("if(window.zoomOut){window.zoomOut();}", null)
+    }
+}
+
 /**
  * Interactive Leaflet WebView map picker hardened with WebViewAssetLoader, strict CSP,
  * disabled file/content access, navigation blocking, decoupled marker vs. route JS updates,
@@ -213,6 +229,7 @@ fun MapPickerWebView(
     routeMode: Boolean = false,
     onMapTapWgs84: (Double, Double) -> Unit,
     onCycleTileProvider: (() -> Unit)? = null,
+    zoomController: MapZoomController? = null,
     modifier: Modifier = Modifier
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -243,6 +260,7 @@ fun MapPickerWebView(
 
     DisposableEffect(Unit) {
         onDispose {
+            zoomController?.attach(null)
             webViewRef?.let { wv ->
                 runCatching {
                     wv.removeJavascriptInterface("AeroLocBridge")
@@ -381,6 +399,7 @@ fun MapPickerWebView(
                     }
                     loadDataWithBaseURL(APP_ASSETS_BASE_URL, htmlContent, "text/html", "UTF-8", null)
                     webViewRef = this
+                    zoomController?.attach(this)
                 }
             },
             update = { wv ->
@@ -613,6 +632,14 @@ private fun buildLeafletHtml(tileProvider: TileProvider, isDark: Boolean): Strin
         map.setView([lat, lng], map.getZoom());
         hasCentered = true;
       }
+    };
+
+    window.zoomIn = function() {
+      map.zoomIn(1);
+    };
+
+    window.zoomOut = function() {
+      map.zoomOut(1);
     };
 
     window.updateRoute = function(waypoints) {

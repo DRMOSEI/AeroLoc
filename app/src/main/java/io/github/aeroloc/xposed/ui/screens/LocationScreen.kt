@@ -1,6 +1,7 @@
 package io.github.aeroloc.xposed.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -23,10 +24,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -74,12 +77,14 @@ import io.github.aeroloc.xposed.model.CoordSystem
 import io.github.aeroloc.xposed.model.CoordTransform
 import io.github.aeroloc.xposed.model.CoordValidator
 import io.github.aeroloc.xposed.model.LatLng
+import io.github.aeroloc.xposed.model.RealLocationFetcher
 import io.github.aeroloc.xposed.model.PlaceSearchItem
 import io.github.aeroloc.xposed.model.PlaceSearchResult
 import io.github.aeroloc.xposed.model.PlaceSearcher
 import io.github.aeroloc.xposed.model.TileProvider
 import io.github.aeroloc.xposed.ui.components.GlassCard
 import io.github.aeroloc.xposed.ui.components.MapPickerWebView
+import io.github.aeroloc.xposed.ui.components.MapZoomController
 import io.github.aeroloc.xposed.ui.components.SelectionDropdown
 import io.github.aeroloc.xposed.ui.components.StatusPill
 import io.github.aeroloc.xposed.ui.theme.AtmosphericTokens
@@ -88,6 +93,16 @@ import io.github.aeroloc.xposed.ui.theme.TabularDisplayStyle
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+
+private fun hasLocationPermission(context: Context): Boolean {
+    return ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_FINE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_COARSE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+}
 
 private fun formatCardinalCoordinates(lat: Double, lng: Double): String {
     val latHem = if (lat >= 0.0) "N" else "S"
@@ -154,6 +169,50 @@ fun LocationScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         startJoystickService(!granted)
+    }
+
+    val mapZoomController = remember { MapZoomController() }
+    var locatingReal by remember { mutableStateOf(false) }
+
+    val performRealLocate: () -> Unit = {
+        if (!locatingReal) {
+            locatingReal = true
+            scope.launch {
+                val result = RealLocationFetcher.getCurrentLocation(context)
+                locatingReal = false
+                result.onSuccess { fix ->
+                    AeroLocRepository.updateLiveCoordinates(
+                        fix.latitude,
+                        fix.longitude,
+                        altitude = fix.altitude ?: config.altitude,
+                        forceLocalFlush = true
+                    )
+                    onShowMessage(
+                        String.format(
+                            Locale.US,
+                            "已定位到真实位置: %.5f, %.5f",
+                            fix.latitude,
+                            fix.longitude
+                        )
+                    )
+                }.onFailure { err ->
+                    onShowMessage("获取真实位置失败: ${err.message ?: "未知错误"}")
+                }
+            }
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            hasLocationPermission(context)
+        if (granted) {
+            performRealLocate()
+        } else {
+            onShowMessage("未授予定位权限，无法获取真实位置")
+        }
     }
 
     // Display coordinates converted to user's selected CoordSystem
@@ -458,10 +517,68 @@ fun LocationScreen(
                     AeroLocRepository.setTileProvider(next)
                     onShowMessage("已切换图源: ${next.label}")
                 },
+                zoomController = mapZoomController,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f)
             )
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CouiButton(
+                    modifier = Modifier.weight(0.8f),
+                    style = CouiButtonStyle.Secondary,
+                    contentPadding = PaddingValues(0.dp),
+                    onClick = { mapZoomController.zoomOut() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Remove,
+                        contentDescription = "缩小地图",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                CouiButton(
+                    modifier = Modifier.weight(0.8f),
+                    style = CouiButtonStyle.Secondary,
+                    contentPadding = PaddingValues(0.dp),
+                    onClick = { mapZoomController.zoomIn() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = "放大地图",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                CouiButton(
+                    modifier = Modifier.weight(1.8f),
+                    style = CouiButtonStyle.Primary,
+                    enabled = !locatingReal,
+                    onClick = {
+                        if (hasLocationPermission(context)) {
+                            performRealLocate()
+                        } else {
+                            locationPermissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MyLocation,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (locatingReal) "定位中…" else "真实位置", maxLines = 1)
+                }
+            }
         }
 
         // 3. Manual Coordinate Input + WGS-84 / GCJ-02 Toggle (2+1 layout)
