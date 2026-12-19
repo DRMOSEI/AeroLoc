@@ -15,6 +15,7 @@ import io.github.aeroloc.xposed.model.HookedTargetSnapshot
 import io.github.aeroloc.xposed.model.LoopMode
 import io.github.aeroloc.xposed.model.MockConfig
 import io.github.aeroloc.xposed.model.RouteWaypoint
+import io.github.aeroloc.xposed.model.SearchProvider
 import io.github.aeroloc.xposed.model.TileProvider
 import io.github.aeroloc.xposed.model.XposedEngineStatus
 import io.github.libxposed.service.HookedTarget
@@ -93,6 +94,15 @@ object AeroLocRepository {
 
     private val _darkModeOverride = MutableStateFlow(-1)
     val darkModeOverride: StateFlow<Int> = _darkModeOverride.asStateFlow()
+
+    private val _defaultSearchProvider = MutableStateFlow(SearchProvider.TENCENT)
+    val defaultSearchProvider: StateFlow<SearchProvider> = _defaultSearchProvider.asStateFlow()
+
+    private val _amapApiKey = MutableStateFlow("")
+    val amapApiKey: StateFlow<String> = _amapApiKey.asStateFlow()
+
+    private val _tencentApiKey = MutableStateFlow("")
+    val tencentApiKey: StateFlow<String> = _tencentApiKey.asStateFlow()
 
     fun init(context: Context) {
         val app = context.applicationContext
@@ -669,6 +679,26 @@ object AeroLocRepository {
         appContext?.let { getLocalUiPrefs(it)?.edit()?.putInt(ConfigKeys.KEY_DARK_MODE_OVERRIDE, mode)?.apply() }
     }
 
+    fun setDefaultSearchProvider(provider: SearchProvider) {
+        _defaultSearchProvider.value = provider
+        appContext?.let {
+            getLocalUiPrefs(it)?.edit()
+                ?.putString(ConfigKeys.KEY_DEFAULT_SEARCH_PROVIDER, provider.name)?.apply()
+        }
+    }
+
+    fun setAmapApiKey(key: String) {
+        val trimmed = key.trim()
+        _amapApiKey.value = trimmed
+        appContext?.let { getLocalUiPrefs(it)?.edit()?.putString(ConfigKeys.KEY_AMAP_API_KEY, trimmed)?.apply() }
+    }
+
+    fun setTencentApiKey(key: String) {
+        val trimmed = key.trim()
+        _tencentApiKey.value = trimmed
+        appContext?.let { getLocalUiPrefs(it)?.edit()?.putString(ConfigKeys.KEY_TENCENT_API_KEY, trimmed)?.apply() }
+    }
+
     fun addFavorite(name: String, lat: Double, lng: Double, alt: Double) {
         if (!CoordValidator.isValidLat(lat) || !CoordValidator.isValidLng(lng)) return
         val safeAlt = CoordValidator.sanitizeAlt(alt)
@@ -750,6 +780,11 @@ object AeroLocRepository {
         _joystickSizeDp.value = prefs.getFloat(ConfigKeys.KEY_JOYSTICK_SIZE, 148f)
             .let { if (it.isFinite()) it.coerceIn(112f, 200f) else 148f }
         _darkModeOverride.value = prefs.getInt(ConfigKeys.KEY_DARK_MODE_OVERRIDE, -1)
+        _defaultSearchProvider.value = runCatching {
+            SearchProvider.valueOf(prefs.getString(ConfigKeys.KEY_DEFAULT_SEARCH_PROVIDER, SearchProvider.TENCENT.name)!!)
+        }.getOrDefault(SearchProvider.TENCENT)
+        _amapApiKey.value = prefs.getString(ConfigKeys.KEY_AMAP_API_KEY, "").orEmpty().trim()
+        _tencentApiKey.value = prefs.getString(ConfigKeys.KEY_TENCENT_API_KEY, "").orEmpty().trim()
 
         val favJson = prefs.getString(ConfigKeys.KEY_FAVORITES_JSON, null)
         if (!favJson.isNullOrBlank()) {

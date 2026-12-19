@@ -18,5 +18,5 @@ AeroLoc uses the following third-party components. Each keeps its own license an
 
 - **License compatibility.** Apache-2.0 (version 2.0), BSD-2-Clause and MPL-2.0 are all compatible with distribution as part of a work licensed under GPL-3.0. MPL-2.0 covers only COUI-Kit's own source files (file-level copyleft); AeroLoc's code is a separate larger work.
 - **COUI-Kit bundled materials.** COUI-Kit's NOTICE states that some of its resources are not MPL-2.0: Skia code under the BSD 3-clause license (Google), AndroidX icon paths under Apache-2.0, and some ColorOS-derived icons and images whose original-vendor rights are reserved. Those remain under their own terms; see https://github.com/ItosEO/COUI-Kit/blob/main/NOTICE.
-- **Map data.** OpenStreetMap (ODbL), CARTO and AMap (Gaode) tiles and the Nominatim search API are fetched over the network at runtime and are not distributed with AeroLoc; follow their respective usage policies.
+- **Map data.** OpenStreetMap (ODbL), AMap (Gaode) and Tencent Map tiles, plus the Nominatim / AMap / Tencent WebService search APIs, are fetched over the network at runtime and are not distributed with AeroLoc; follow their respective usage policies. User-supplied API keys are stored only in the app's local preferences and are never committed to the repository.
 - Test-only dependencies are not part of the distributed APK.

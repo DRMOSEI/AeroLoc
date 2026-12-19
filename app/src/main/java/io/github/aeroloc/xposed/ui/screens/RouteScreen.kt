@@ -2,6 +2,7 @@ package io.github.aeroloc.xposed.ui.screens
 
 import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -54,6 +55,7 @@ import io.github.aeroloc.xposed.model.SpeedPreset
 import io.github.aeroloc.xposed.model.TileProvider
 import io.github.aeroloc.xposed.ui.components.GlassCard
 import io.github.aeroloc.xposed.ui.components.MapPickerWebView
+import io.github.aeroloc.xposed.ui.components.SelectionDropdown
 import io.github.aeroloc.xposed.ui.components.StatusPill
 import io.github.aeroloc.xposed.ui.theme.AtmosphericTokens
 import io.github.aeroloc.xposed.ui.theme.TabularCompactStyle
@@ -254,6 +256,27 @@ fun RouteScreen(
                 .padding(horizontal = 16.dp),
             contentPadding = 12.dp
         ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "地图图源",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                SelectionDropdown(
+                    modifier = Modifier.weight(1f),
+                    options = TileProvider.entries.toList(),
+                    selected = tileProvider,
+                    optionLabel = { it.label },
+                    onSelect = { AeroLocRepository.setTileProvider(it) }
+                )
+            }
+            Spacer(Modifier.height(10.dp))
             MapPickerWebView(
                 latitudeWgs84 = config.latitude,
                 longitudeWgs84 = config.longitude,
@@ -277,7 +300,7 @@ fun RouteScreen(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(230.dp)
+                    .aspectRatio(1f)
             )
         }
 

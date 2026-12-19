@@ -54,14 +54,7 @@ import io.github.aeroloc.xposed.model.LatLng
 import io.github.aeroloc.xposed.model.RouteWaypoint
 import io.github.aeroloc.xposed.model.TileProvider
 import io.github.aeroloc.xposed.ui.theme.AtmosphericTokens
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
 
 private const val APP_ASSETS_HOST = "appassets.androidplatform.net"
 private const val APP_ASSETS_BASE_URL = "https://$APP_ASSETS_HOST/assets/"
@@ -157,75 +150,6 @@ fun StatusPill(
                 color = dotColor,
                 fontWeight = FontWeight.Medium
             )
-        }
-    }
-}
-
-data class NominatimResult(
-    val displayName: String,
-    val lat: Double,
-    val lng: Double
-)
-
-sealed interface NominatimSearchResult {
-    data class Success(val items: List<NominatimResult>) : NominatimSearchResult
-    data object RateLimited : NominatimSearchResult
-    data class Error(val message: String) : NominatimSearchResult
-}
-
-object NominatimPlaceSearcher {
-    private const val USER_AGENT = "AeroLoc/1.0 (Android Location Tool)"
-    private const val MIN_REQUEST_INTERVAL_MS = 1100L
-    private val lastRequestMs = AtomicLong(0L)
-
-    suspend fun search(query: String): NominatimSearchResult = withContext(Dispatchers.IO) {
-        if (query.isBlank()) return@withContext NominatimSearchResult.Success(emptyList())
-
-        // Enforce client-side Nominatim usage policy rate limit (<= 1 req/s)
-        val now = System.currentTimeMillis()
-        while (true) {
-            val prev = lastRequestMs.get()
-            if (prev > 0L && (now - prev) < MIN_REQUEST_INTERVAL_MS) {
-                return@withContext NominatimSearchResult.Error("搜索过于频繁，请 1 秒后再试")
-            }
-            if (lastRequestMs.compareAndSet(prev, now)) break
-        }
-
-        try {
-            val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-            val url = URL("https://nominatim.openstreetmap.org/search?format=json&limit=6&q=$encoded")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            }
-            try {
-                val code = conn.responseCode
-                if (code == 429 || code == 403) {
-                    return@withContext NominatimSearchResult.RateLimited
-                }
-                if (code != 200) {
-                    return@withContext NominatimSearchResult.Error("HTTP $code")
-                }
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                val arr = JSONArray(text)
-                val results = mutableListOf<NominatimResult>()
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val lat = CoordValidator.parseFiniteDouble(obj.optString("lat")) ?: continue
-                    val lon = CoordValidator.parseFiniteDouble(obj.optString("lon")) ?: continue
-                    if (!CoordValidator.isValidLat(lat) || !CoordValidator.isValidLng(lon)) continue
-                    val name = obj.optString("display_name", "$lat, $lon")
-                    results.add(NominatimResult(name, lat, lon))
-                }
-                NominatimSearchResult.Success(results)
-            } finally {
-                conn.disconnect()
-            }
-        } catch (e: Exception) {
-            NominatimSearchResult.Error(e.message ?: "网络连接失败")
         }
     }
 }
@@ -550,16 +474,20 @@ private fun buildLeafletHtml(tileProvider: TileProvider, isDark: Boolean): Strin
     val tileUrl = when (tileProvider) {
         TileProvider.OSM_STANDARD -> "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
         TileProvider.AMAP_STANDARD -> "https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"
+        TileProvider.TENCENT_STANDARD -> "https://rt{s}.map.gtimg.com/tile?z={z}&x={x}&y={y}&type=vector&styleid=1"
     }
     val subdomains = when (tileProvider) {
         TileProvider.AMAP_STANDARD -> "['1','2','3','4']"
+        TileProvider.TENCENT_STANDARD -> "['0','1','2','3']"
         TileProvider.OSM_STANDARD -> "[]"
     }
     val attribution = when (tileProvider) {
         TileProvider.OSM_STANDARD -> "© OpenStreetMap contributors"
         TileProvider.AMAP_STANDARD -> "© AutoNavi / 高德地图"
+        TileProvider.TENCENT_STANDARD -> "© 腾讯地图"
     }
     val isGcj = tileProvider.usesGcj02
+    val isTms = tileProvider == TileProvider.TENCENT_STANDARD
     val bgHex = if (isDark) "#161618" else "#F8F9FB"
     val offlineTextHex = if (isDark) "#949BA3" else "#666C73"
     val accentHex = if (isDark) "#2B8EFF" else "#007AFF"
@@ -573,7 +501,7 @@ private fun buildLeafletHtml(tileProvider: TileProvider, isDark: Boolean): Strin
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://appassets.androidplatform.net; img-src 'self' data: blob: https://*.is.autonavi.com https://*.openstreetmap.org https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline' https://appassets.androidplatform.net; script-src 'self' 'unsafe-inline' https://appassets.androidplatform.net;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://appassets.androidplatform.net; img-src 'self' data: blob: https://*.is.autonavi.com https://*.map.gtimg.com https://*.openstreetmap.org https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline' https://appassets.androidplatform.net; script-src 'self' 'unsafe-inline' https://appassets.androidplatform.net;">
 <link rel="stylesheet" href="https://appassets.androidplatform.net/assets/leaflet/leaflet.min.css"/>
 <script src="https://appassets.androidplatform.net/assets/leaflet/leaflet.min.js"></script>
 <style>
@@ -636,7 +564,7 @@ private fun buildLeafletHtml(tileProvider: TileProvider, isDark: Boolean): Strin
       subdomains: $subdomains,
       maxZoom: 19,
       zIndex: 2,
-      attribution: '$attribution'
+      attribution: '$attribution'${if (isTms) ",\n      tms: true" else ""}
     }).addTo(map);
 
     var tileErrorCount = 0;

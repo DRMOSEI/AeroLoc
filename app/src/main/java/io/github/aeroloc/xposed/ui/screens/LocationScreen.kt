@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -73,12 +74,13 @@ import io.github.aeroloc.xposed.model.CoordSystem
 import io.github.aeroloc.xposed.model.CoordTransform
 import io.github.aeroloc.xposed.model.CoordValidator
 import io.github.aeroloc.xposed.model.LatLng
+import io.github.aeroloc.xposed.model.PlaceSearchItem
+import io.github.aeroloc.xposed.model.PlaceSearchResult
+import io.github.aeroloc.xposed.model.PlaceSearcher
 import io.github.aeroloc.xposed.model.TileProvider
 import io.github.aeroloc.xposed.ui.components.GlassCard
 import io.github.aeroloc.xposed.ui.components.MapPickerWebView
-import io.github.aeroloc.xposed.ui.components.NominatimPlaceSearcher
-import io.github.aeroloc.xposed.ui.components.NominatimResult
-import io.github.aeroloc.xposed.ui.components.NominatimSearchResult
+import io.github.aeroloc.xposed.ui.components.SelectionDropdown
 import io.github.aeroloc.xposed.ui.components.StatusPill
 import io.github.aeroloc.xposed.ui.theme.AtmosphericTokens
 import io.github.aeroloc.xposed.ui.theme.TabularCompactStyle
@@ -108,6 +110,9 @@ fun LocationScreen(
     val config by AeroLocRepository.config.collectAsState()
     val coordSystem by AeroLocRepository.coordSystem.collectAsState()
     val tileProvider by AeroLocRepository.tileProvider.collectAsState()
+    val defaultSearchProvider by AeroLocRepository.defaultSearchProvider.collectAsState()
+    val amapApiKey by AeroLocRepository.amapApiKey.collectAsState()
+    val tencentApiKey by AeroLocRepository.tencentApiKey.collectAsState()
     val favorites by AeroLocRepository.favorites.collectAsState()
     val joystickRunning by JoystickOverlayService.isRunning.collectAsState()
     val joystickError by JoystickOverlayService.serviceError.collectAsState()
@@ -181,7 +186,13 @@ fun LocationScreen(
     // Place search state
     var searchQuery by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
-    var searchResults by remember { mutableStateOf<List<NominatimResult>>(emptyList()) }
+    var searchResults by remember { mutableStateOf<List<PlaceSearchItem>>(emptyList()) }
+    val activeSearchSource = PlaceSearcher.resolveSource(
+        tileProvider,
+        defaultSearchProvider,
+        amapApiKey,
+        tencentApiKey
+    )
 
     // Persistent Add Favorite Dialog state
     var showFavDialog by rememberSaveable { mutableStateOf(false) }
@@ -316,7 +327,7 @@ fun LocationScreen(
             }
         }
 
-        // 2. Interactive Map Card (Search + Tile Switcher + 280dp Leaflet Map)
+        // 2. Interactive Map Card (Search + Tile Dropdown + 1:1 Leaflet Map)
         GlassCard(
             modifier = Modifier
                 .fillMaxWidth()
@@ -332,7 +343,7 @@ fun LocationScreen(
                     modifier = Modifier.weight(1f),
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = "搜索地点 (OpenStreetMap Nominatim)",
+                    placeholder = "搜索地点 (${activeSearchSource.label})",
                     minLines = 1,
                     maxLines = 1,
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
@@ -344,20 +355,29 @@ fun LocationScreen(
                     onClick = {
                         scope.launch {
                             searching = true
-                            val result = NominatimPlaceSearcher.search(searchQuery)
+                            val source = PlaceSearcher.resolveSource(
+                                tileProvider,
+                                defaultSearchProvider,
+                                amapApiKey,
+                                tencentApiKey
+                            )
+                            val result = PlaceSearcher.search(
+                                query = searchQuery,
+                                source = source,
+                                amapKey = amapApiKey,
+                                tencentKey = tencentApiKey,
+                                nearLat = config.latitude,
+                                nearLng = config.longitude
+                            )
                             searching = false
                             when (result) {
-                                is NominatimSearchResult.Success -> {
+                                is PlaceSearchResult.Success -> {
                                     searchResults = result.items
                                     if (result.items.isEmpty()) {
                                         onShowMessage("未找到匹配地点")
                                     }
                                 }
-                                is NominatimSearchResult.RateLimited -> {
-                                    searchResults = emptyList()
-                                    onShowMessage("Nominatim 请求过于频繁，请稍后再试")
-                                }
-                                is NominatimSearchResult.Error -> {
+                                is PlaceSearchResult.Error -> {
                                     searchResults = emptyList()
                                     onShowMessage(result.message)
                                 }
@@ -408,18 +428,19 @@ fun LocationScreen(
             }
 
             Spacer(Modifier.height(10.dp))
-            SegmentedControl(
+            Text(
+                text = "地图图源",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+            Spacer(Modifier.height(6.dp))
+            SelectionDropdown(
                 modifier = Modifier.fillMaxWidth(),
-                labels = TileProvider.entries.map {
-                    when (it) {
-                        TileProvider.OSM_STANDARD -> "OSM"
-                        TileProvider.AMAP_STANDARD -> "高德"
-                    }
-                },
-                selectedIndex = TileProvider.entries.indexOf(tileProvider).coerceAtLeast(0),
-                onSelected = { idx ->
-                    TileProvider.entries.getOrNull(idx)?.let { AeroLocRepository.setTileProvider(it) }
-                }
+                options = TileProvider.entries,
+                selected = tileProvider,
+                optionLabel = { it.label },
+                onSelect = { AeroLocRepository.setTileProvider(it) }
             )
 
             Spacer(Modifier.height(10.dp))
@@ -439,7 +460,7 @@ fun LocationScreen(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(280.dp)
+                    .aspectRatio(1f)
             )
         }
 
