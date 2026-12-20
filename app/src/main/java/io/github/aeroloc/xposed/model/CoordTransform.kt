@@ -15,6 +15,7 @@ object CoordTransform {
     private const val EARTH_RADIUS_M = 6371008.8
     private const val A = 6378245.0
     private const val EE = 0.00669342162296594323
+    private const val X_PI = PI * 3000.0 / 180.0
 
     fun outOfChina(lat: Double, lng: Double): Boolean {
         return lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271
@@ -65,6 +66,52 @@ object CoordTransform {
             if (abs(dLat) < 1e-9 && abs(dLng) < 1e-9) return LatLng(wgsLat, wgsLng)
         }
         return LatLng(wgsLat, wgsLng)
+    }
+
+    /**
+     * Converts GCJ-02 (Mars) coordinates to Baidu BD-09 coordinates.
+     */
+    fun gcj02ToBd09(gcjLat: Double, gcjLng: Double): LatLng {
+        if (outOfChina(gcjLat, gcjLng)) return LatLng(gcjLat, gcjLng)
+        val z = sqrt(gcjLng * gcjLng + gcjLat * gcjLat) + 0.00002 * sin(gcjLat * X_PI)
+        val theta = atan2(gcjLat, gcjLng) + 0.000003 * cos(gcjLng * X_PI)
+        val bdLng = z * cos(theta) + 0.0065
+        val bdLat = z * sin(theta) + 0.006
+        return LatLng(bdLat, bdLng)
+    }
+
+    /**
+     * Iterative high-precision inverse transform from Baidu BD-09 to GCJ-02 (< 0.01m error).
+     */
+    fun bd09ToGcj02(bdLat: Double, bdLng: Double): LatLng {
+        if (outOfChina(bdLat - 0.006, bdLng - 0.0065)) return LatLng(bdLat, bdLng)
+        val x = bdLng - 0.0065
+        val y = bdLat - 0.006
+        val z = sqrt(x * x + y * y) - 0.00002 * sin(y * X_PI)
+        val theta = atan2(y, x) - 0.000003 * cos(x * X_PI)
+        var gcjLng = z * cos(theta)
+        var gcjLat = z * sin(theta)
+        repeat(4) {
+            val projected = gcj02ToBd09(gcjLat, gcjLng)
+            val dLat = projected.lat - bdLat
+            val dLng = projected.lng - bdLng
+            gcjLat -= dLat
+            gcjLng -= dLng
+            if (abs(dLat) < 1e-10 && abs(dLng) < 1e-10) return LatLng(gcjLat, gcjLng)
+        }
+        return LatLng(gcjLat, gcjLng)
+    }
+
+    fun wgs84ToBd09(lat: Double, lng: Double): LatLng {
+        if (outOfChina(lat, lng)) return LatLng(lat, lng)
+        val gcj = wgs84ToGcj02(lat, lng)
+        return gcj02ToBd09(gcj.lat, gcj.lng)
+    }
+
+    fun bd09ToWgs84(bdLat: Double, bdLng: Double): LatLng {
+        if (outOfChina(bdLat - 0.006, bdLng - 0.0065)) return LatLng(bdLat, bdLng)
+        val gcj = bd09ToGcj02(bdLat, bdLng)
+        return gcj02ToWgs84(gcj.lat, gcj.lng)
     }
 
     /**

@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicLong
 enum class SearchSource(val label: String) {
     TENCENT("腾讯地图"),
     AMAP("高德地图"),
+    BAIDU("百度地图"),
     NOMINATIM("OpenStreetMap")
 }
 
@@ -29,8 +30,8 @@ sealed interface PlaceSearchResult {
 }
 
 /**
- * Unified place search backed by Tencent / AMap WebService APIs or OSM Nominatim.
- * Tencent and AMap return GCJ-02 coordinates, converted to WGS-84 for AeroLoc injection.
+ * Unified place search backed by Tencent / AMap / Baidu WebService APIs or OSM Nominatim.
+ * Tencent and AMap return GCJ-02 coordinates; Baidu returns BD-09 coordinates — all converted to WGS-84 for AeroLoc injection.
  */
 object PlaceSearcher {
     private const val USER_AGENT = "AeroLoc/1.0 (Android Location Tool)"
@@ -41,41 +42,59 @@ object PlaceSearcher {
         tileProvider: TileProvider,
         defaultProvider: SearchProvider,
         amapKey: String,
-        tencentKey: String
+        tencentKey: String,
+        baiduKey: String = ""
     ): SearchSource {
         if (tileProvider == TileProvider.OSM_STANDARD) return SearchSource.NOMINATIM
         val tilePreferred = when (tileProvider) {
             TileProvider.AMAP_STANDARD -> SearchProvider.AMAP
             TileProvider.TENCENT_STANDARD -> SearchProvider.TENCENT
+            TileProvider.BAIDU_STANDARD -> SearchProvider.BAIDU
             TileProvider.OSM_STANDARD -> return SearchSource.NOMINATIM
         }
-        if (keyFor(tilePreferred, amapKey, tencentKey).isNotBlank()) {
+        if (keyFor(tilePreferred, amapKey, tencentKey, baiduKey).isNotBlank()) {
             return tilePreferred.toSource()
         }
-        // No dedicated key for this map source: fall back to the configured default search provider.
-        if (keyFor(defaultProvider, amapKey, tencentKey).isNotBlank()) {
+        // No dedicated key for this map source: fall back to the configured default search provider, or any other configured key.
+        if (keyFor(defaultProvider, amapKey, tencentKey, baiduKey).isNotBlank()) {
             return defaultProvider.toSource()
         }
+        SearchProvider.entries.firstOrNull {
+            keyFor(it, amapKey, tencentKey, baiduKey).isNotBlank()
+        }?.let { return it.toSource() }
         return tilePreferred.toSource()
     }
 
-    fun keyFor(provider: SearchProvider, amapKey: String, tencentKey: String): String {
+    fun keyFor(
+        provider: SearchProvider,
+        amapKey: String,
+        tencentKey: String,
+        baiduKey: String = ""
+    ): String {
         return when (provider) {
             SearchProvider.AMAP -> amapKey.trim()
             SearchProvider.TENCENT -> tencentKey.trim()
+            SearchProvider.BAIDU -> baiduKey.trim()
         }
     }
 
-    fun missingKeyMessage(source: SearchSource, amapKey: String, tencentKey: String): String? {
+    fun missingKeyMessage(
+        source: SearchSource,
+        amapKey: String,
+        tencentKey: String,
+        baiduKey: String = ""
+    ): String? {
         val hasKey = when (source) {
             SearchSource.AMAP -> amapKey.isNotBlank()
             SearchSource.TENCENT -> tencentKey.isNotBlank()
+            SearchSource.BAIDU -> baiduKey.isNotBlank()
             SearchSource.NOMINATIM -> true
         }
         if (hasKey) return null
         return when (source) {
             SearchSource.AMAP -> "请先在「引擎」页填写高德地图 Key 后再搜索"
             SearchSource.TENCENT -> "请先在「引擎」页填写腾讯地图 Key 后再搜索"
+            SearchSource.BAIDU -> "请先在「引擎」页填写百度地图 Key 后再搜索"
             SearchSource.NOMINATIM -> null
         }
     }
@@ -83,6 +102,7 @@ object PlaceSearcher {
     private fun SearchProvider.toSource(): SearchSource = when (this) {
         SearchProvider.AMAP -> SearchSource.AMAP
         SearchProvider.TENCENT -> SearchSource.TENCENT
+        SearchProvider.BAIDU -> SearchSource.BAIDU
     }
 
     fun buildTencentSearchUrl(query: String, key: String, nearLat: Double, nearLng: Double): String {
@@ -106,6 +126,25 @@ object PlaceSearcher {
         val encodedKey = URLEncoder.encode(key.trim(), "UTF-8")
         return "https://restapi.amap.com/v3/place/text?keywords=$q&location=$location" +
             "&offset=6&page=1&extensions=base&key=$encodedKey"
+    }
+
+    fun buildBaiduSearchUrl(query: String, key: String, nearLat: Double, nearLng: Double): String {
+        val q = URLEncoder.encode(query.trim(), "UTF-8")
+        val region = URLEncoder.encode("全国", "UTF-8")
+        val encodedKey = URLEncoder.encode(key.trim(), "UTF-8")
+        return "https://api.map.baidu.com/place/v2/search?query=$q&region=$region&city_limit=false" +
+            "&output=json&page_size=6&page_num=0&ret_coordtype=bd09ll&ak=$encodedKey"
+    }
+
+    fun buildBaiduNearbySearchUrl(query: String, key: String, nearLat: Double, nearLng: Double): String {
+        val q = URLEncoder.encode(query.trim(), "UTF-8")
+        val safeLat = CoordValidator.sanitizeLat(nearLat)
+        val safeLng = CoordValidator.sanitizeLng(nearLng)
+        val location = URLEncoder.encode(String.format(Locale.US, "%.6f,%.6f", safeLat, safeLng), "UTF-8")
+        val encodedKey = URLEncoder.encode(key.trim(), "UTF-8")
+        return "https://api.map.baidu.com/place/v2/search?query=$q&location=$location" +
+            "&radius=5000&radius_limit=false&coord_type=1&ret_coordtype=bd09ll" +
+            "&output=json&page_size=6&page_num=0&ak=$encodedKey"
     }
 
     fun buildNominatimUrl(query: String): String {
@@ -181,6 +220,57 @@ object PlaceSearcher {
         }
     }
 
+    fun parseBaiduSearchResponse(text: String): PlaceSearchResult {
+        return runCatching {
+            val obj = JSONObject(text)
+            val status = obj.optInt("status", -1)
+            if (status != 0) {
+                val msg = obj.optString("message", "")
+                return@runCatching PlaceSearchResult.Error(baiduError(status, msg))
+            }
+            val arr = obj.optJSONArray("results") ?: JSONArray()
+            val items = mutableListOf<PlaceSearchItem>()
+            for (i in 0 until arr.length()) {
+                val poi = arr.optJSONObject(i) ?: continue
+                val loc = poi.optJSONObject("location") ?: continue
+                val lat = CoordValidator.parseFiniteDouble(loc.optString("lat")) ?: continue
+                val lng = CoordValidator.parseFiniteDouble(loc.optString("lng")) ?: continue
+                if (!CoordValidator.isValidLat(lat) || !CoordValidator.isValidLng(lng)) continue
+                val title = poi.optString("name", "").trim()
+                val rawAddress = poi.optString("address", "").trim()
+                val regionFallback = listOf(
+                    poi.optString("province", "").trim(),
+                    poi.optString("city", "").trim(),
+                    poi.optString("area", "").trim()
+                ).filter { it.isNotBlank() }.distinct().joinToString("")
+                val address = rawAddress.ifBlank { regionFallback }
+                val display = when {
+                    title.isBlank() -> address
+                    address.isBlank() || title.contains(address) -> title
+                    else -> "$title · $address"
+                }.ifBlank { String.format(Locale.US, "%.6f, %.6f", lat, lng) }
+                val wgs = CoordTransform.bd09ToWgs84(lat, lng)
+                if (!CoordValidator.isValidLat(wgs.lat) || !CoordValidator.isValidLng(wgs.lng)) continue
+                items.add(PlaceSearchItem(display, address, wgs.lat, wgs.lng))
+            }
+            PlaceSearchResult.Success(items)
+        }.getOrElse { err ->
+            PlaceSearchResult.Error("百度搜索响应解析失败: ${err.message ?: "未知错误"}")
+        }
+    }
+
+    private fun isBaiduCityListOnly(body: String): Boolean {
+        return runCatching {
+            val obj = JSONObject(body)
+            if (obj.optInt("status", -1) != 0) return@runCatching false
+            if (obj.optString("result_type", "") == "city_type") return@runCatching true
+            val arr = obj.optJSONArray("results") ?: return@runCatching false
+            arr.length() > 0 && (0 until arr.length()).none { idx ->
+                arr.optJSONObject(idx)?.optJSONObject("location") != null
+            }
+        }.getOrDefault(false)
+    }
+
     fun parseNominatimSearchResponse(text: String): PlaceSearchResult {
         return runCatching {
             val arr = JSONArray(text)
@@ -215,16 +305,27 @@ object PlaceSearcher {
         else -> "高德地图搜索失败: ${info.ifBlank { "未知错误" }}"
     }
 
+    private fun baiduError(status: Int, message: String): String = when (status) {
+        2 -> "百度地图搜索参数错误（2）"
+        5, 200, 201, 250, 251, 252 -> "百度地图 Key (AK) 无效或不存在（$status）"
+        3, 101, 240, 260, 261 -> "百度地图 Key 未开启地点检索 WebService 权限（$status）"
+        102, 210, 211, 220 ->
+            "百度地图 Key 校验未通过，请使用服务端 AK 并将 IP 白名单设为 0.0.0.0/0（$status）"
+        4, 301, 302, 401, 402 -> "百度地图 Key 调用配额或并发已达上限（$status）"
+        else -> "百度地图搜索失败（$status）: ${message.ifBlank { "未知错误" }}"
+    }
+
     suspend fun search(
         query: String,
         source: SearchSource,
         amapKey: String,
         tencentKey: String,
         nearLat: Double,
-        nearLng: Double
+        nearLng: Double,
+        baiduKey: String = ""
     ): PlaceSearchResult = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext PlaceSearchResult.Success(emptyList())
-        missingKeyMessage(source, amapKey, tencentKey)?.let {
+        missingKeyMessage(source, amapKey, tencentKey, baiduKey)?.let {
             return@withContext PlaceSearchResult.Error(it)
         }
 
@@ -240,6 +341,7 @@ object PlaceSearcher {
         val url = when (source) {
             SearchSource.TENCENT -> buildTencentSearchUrl(query, tencentKey, nearLat, nearLng)
             SearchSource.AMAP -> buildAmapSearchUrl(query, amapKey, nearLat, nearLng)
+            SearchSource.BAIDU -> buildBaiduSearchUrl(query, baiduKey, nearLat, nearLng)
             SearchSource.NOMINATIM -> buildNominatimUrl(query)
         }
         runCatching {
@@ -253,6 +355,19 @@ object PlaceSearcher {
             when (source) {
                 SearchSource.TENCENT -> parseTencentSearchResponse(body)
                 SearchSource.AMAP -> parseAmapSearchResponse(body)
+                SearchSource.BAIDU -> {
+                    val primary = parseBaiduSearchResponse(body)
+                    if (primary is PlaceSearchResult.Success &&
+                        primary.items.isEmpty() &&
+                        isBaiduCityListOnly(body)
+                    ) {
+                        val nearbyUrl = buildBaiduNearbySearchUrl(query, baiduKey, nearLat, nearLng)
+                        val (nearCode, nearBody) = httpGet(nearbyUrl)
+                        if (nearCode == 200) parseBaiduSearchResponse(nearBody) else primary
+                    } else {
+                        primary
+                    }
+                }
                 SearchSource.NOMINATIM -> parseNominatimSearchResponse(body)
             }
         }.getOrElse { err ->

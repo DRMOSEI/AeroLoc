@@ -7,15 +7,22 @@ enum class CoordSystem(val label: String) {
     GCJ02("GCJ-02 (火星)")
 }
 
-enum class TileProvider(val id: String, val label: String, val usesGcj02: Boolean) {
+enum class TileProvider(
+    val id: String,
+    val label: String,
+    val usesGcj02: Boolean,
+    val usesBd09: Boolean = false
+) {
     AMAP_STANDARD("amap", "高德地图 (GCJ-02)", true),
     TENCENT_STANDARD("tencent", "腾讯地图 (GCJ-02)", true),
+    BAIDU_STANDARD("baidu", "百度地图 (BD-09)", false, true),
     OSM_STANDARD("osm", "OpenStreetMap", false)
 }
 
 enum class SearchProvider(val id: String, val label: String, val gcj02: Boolean) {
     TENCENT("tencent", "腾讯地图", true),
-    AMAP("amap", "高德地图", true)
+    AMAP("amap", "高德地图", true),
+    BAIDU("baidu", "百度地图", false)
 }
 
 enum class SpeedPreset(val label: String, val speedMps: Float) {

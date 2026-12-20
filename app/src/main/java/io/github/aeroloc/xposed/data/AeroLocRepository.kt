@@ -104,6 +104,9 @@ object AeroLocRepository {
     private val _tencentApiKey = MutableStateFlow("")
     val tencentApiKey: StateFlow<String> = _tencentApiKey.asStateFlow()
 
+    private val _baiduApiKey = MutableStateFlow("")
+    val baiduApiKey: StateFlow<String> = _baiduApiKey.asStateFlow()
+
     fun init(context: Context) {
         val app = context.applicationContext
         appContext = app
@@ -699,6 +702,12 @@ object AeroLocRepository {
         appContext?.let { getLocalUiPrefs(it)?.edit()?.putString(ConfigKeys.KEY_TENCENT_API_KEY, trimmed)?.apply() }
     }
 
+    fun setBaiduApiKey(key: String) {
+        val trimmed = key.trim()
+        _baiduApiKey.value = trimmed
+        appContext?.let { getLocalUiPrefs(it)?.edit()?.putString(ConfigKeys.KEY_BAIDU_API_KEY, trimmed)?.apply() }
+    }
+
     fun addFavorite(name: String, lat: Double, lng: Double, alt: Double) {
         if (!CoordValidator.isValidLat(lat) || !CoordValidator.isValidLng(lng)) return
         val safeAlt = CoordValidator.sanitizeAlt(alt)
@@ -785,6 +794,7 @@ object AeroLocRepository {
         }.getOrDefault(SearchProvider.TENCENT)
         _amapApiKey.value = prefs.getString(ConfigKeys.KEY_AMAP_API_KEY, "").orEmpty().trim()
         _tencentApiKey.value = prefs.getString(ConfigKeys.KEY_TENCENT_API_KEY, "").orEmpty().trim()
+        _baiduApiKey.value = prefs.getString(ConfigKeys.KEY_BAIDU_API_KEY, "").orEmpty().trim()
 
         val favJson = prefs.getString(ConfigKeys.KEY_FAVORITES_JSON, null)
         if (!favJson.isNullOrBlank()) {

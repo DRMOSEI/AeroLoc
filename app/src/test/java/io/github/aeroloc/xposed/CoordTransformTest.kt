@@ -43,6 +43,36 @@ class CoordTransformTest {
         val wgs = CoordTransform.gcj02ToWgs84(lat, lng)
         assertEquals(lat, wgs.lat, 1e-12)
         assertEquals(lng, wgs.lng, 1e-12)
+
+        val bd = CoordTransform.wgs84ToBd09(lat, lng)
+        assertEquals(lat, bd.lat, 1e-12)
+        assertEquals(lng, bd.lng, 1e-12)
+
+        val fromBd = CoordTransform.bd09ToWgs84(lat, lng)
+        assertEquals(lat, fromBd.lat, 1e-12)
+        assertEquals(lng, fromBd.lng, 1e-12)
+    }
+
+    @Test
+    fun wgs84AndBd09_roundTripWithinSubMeterAccuracyInChina() {
+        val testPoints = listOf(
+            39.904200 to 116.407400, // Beijing
+            31.239700 to 121.499800, // Shanghai
+            22.543099 to 114.057868  // Shenzhen
+        )
+        for ((lat, lng) in testPoints) {
+            val gcj = CoordTransform.wgs84ToGcj02(lat, lng)
+            val bd = CoordTransform.wgs84ToBd09(lat, lng)
+            assertTrue("BD-09 offset expected over GCJ-02 in China", bd.lat != gcj.lat || bd.lng != gcj.lng)
+
+            val roundTripGcj = CoordTransform.bd09ToGcj02(bd.lat, bd.lng)
+            val gcjErr = CoordTransform.haversineMeters(gcj.lat, gcj.lng, roundTripGcj.lat, roundTripGcj.lng)
+            assertTrue("BD-09 <-> GCJ-02 round-trip error should be < 0.05m, was $gcjErr", gcjErr < 0.05)
+
+            val roundTripWgs = CoordTransform.bd09ToWgs84(bd.lat, bd.lng)
+            val wgsErr = CoordTransform.haversineMeters(lat, lng, roundTripWgs.lat, roundTripWgs.lng)
+            assertTrue("BD-09 <-> WGS-84 round-trip error should be < 0.1m, was $wgsErr", wgsErr < 0.1)
+        }
     }
 
     @Test

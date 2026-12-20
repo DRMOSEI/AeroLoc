@@ -128,6 +128,7 @@ fun LocationScreen(
     val defaultSearchProvider by AeroLocRepository.defaultSearchProvider.collectAsState()
     val amapApiKey by AeroLocRepository.amapApiKey.collectAsState()
     val tencentApiKey by AeroLocRepository.tencentApiKey.collectAsState()
+    val baiduApiKey by AeroLocRepository.baiduApiKey.collectAsState()
     val favorites by AeroLocRepository.favorites.collectAsState()
     val joystickRunning by JoystickOverlayService.isRunning.collectAsState()
     val joystickError by JoystickOverlayService.serviceError.collectAsState()
@@ -250,7 +251,8 @@ fun LocationScreen(
         tileProvider,
         defaultSearchProvider,
         amapApiKey,
-        tencentApiKey
+        tencentApiKey,
+        baiduApiKey
     )
 
     // Persistent Add Favorite Dialog state
@@ -418,7 +420,8 @@ fun LocationScreen(
                                 tileProvider,
                                 defaultSearchProvider,
                                 amapApiKey,
-                                tencentApiKey
+                                tencentApiKey,
+                                baiduApiKey
                             )
                             val result = PlaceSearcher.search(
                                 query = searchQuery,
@@ -426,7 +429,8 @@ fun LocationScreen(
                                 amapKey = amapApiKey,
                                 tencentKey = tencentApiKey,
                                 nearLat = config.latitude,
-                                nearLng = config.longitude
+                                nearLng = config.longitude,
+                                baiduKey = baiduApiKey
                             )
                             searching = false
                             when (result) {

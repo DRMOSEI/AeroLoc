@@ -61,9 +61,11 @@ fun EngineScreen(
     val defaultSearchProvider by AeroLocRepository.defaultSearchProvider.collectAsState()
     val amapApiKey by AeroLocRepository.amapApiKey.collectAsState()
     val tencentApiKey by AeroLocRepository.tencentApiKey.collectAsState()
+    val baiduApiKey by AeroLocRepository.baiduApiKey.collectAsState()
 
     var amapKeyDraft by remember { mutableStateOf(amapApiKey) }
     var tencentKeyDraft by remember { mutableStateOf(tencentApiKey) }
+    var baiduKeyDraft by remember { mutableStateOf(baiduApiKey) }
 
     Column(
         modifier = Modifier
@@ -336,7 +338,7 @@ fun EngineScreen(
         // 4. Search Provider & Custom API Keys
         CouiGroup(
             title = "搜索与自定义 Key",
-            footer = "Key 仅保存在本机，用于高德 / 腾讯地点搜索；未填 Key 时回退到默认搜索源。",
+            footer = "Key 仅保存在本机，用于高德 / 腾讯 / 百度地点搜索；未填当前图源 Key 时自动回退到已配置 Key 的搜索源。",
             colors = pageColors
         ) {
             Column(
@@ -393,6 +395,26 @@ fun EngineScreen(
                     },
                     title = "腾讯地图 Key",
                     placeholder = "腾讯位置服务 WebService Key",
+                    minLines = 1,
+                    maxLines = 1,
+                    contentPadding = PaddingValues(top = 10.dp, bottom = 11.dp)
+                )
+            }
+            CouiDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                UnderlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = baiduKeyDraft,
+                    onValueChange = { value ->
+                        baiduKeyDraft = value
+                        AeroLocRepository.setBaiduApiKey(value)
+                    },
+                    title = "百度地图 Key",
+                    placeholder = "百度地图服务端 WebService AK",
                     minLines = 1,
                     maxLines = 1,
                     contentPadding = PaddingValues(top = 10.dp, bottom = 11.dp)
