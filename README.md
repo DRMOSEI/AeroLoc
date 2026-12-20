@@ -43,7 +43,7 @@
 
 * **实时移动模拟与自由选点**
 
-  * **免费交互式地图**：内置 Leaflet 离线网格兜底、1:1 地图与下拉图源切换（高德 GCJ-02 / 腾讯 GCJ-02 / 百度 BD-09 / OpenStreetMap）、WGS-84 与 GCJ-02 / BD-09 自动纠偏转换；搜索支持高德、腾讯、百度 WebService（需在「引擎」页填写自定义 Key）及 Nominatim（客户端自动限速 ≤1 req/s）。
+  * **免费交互式地图**：内置 Leaflet 离线网格兜底、1:1 地图与下拉图源切换（高德 GCJ-02 / 腾讯 GCJ-02 / 百度 BD-09 / OpenStreetMap）、WGS-84 与 GCJ-02 / BD-09 自动纠偏转换；搜索支持高德、腾讯、百度 WebService（在「引擎」页填写自定义 Key 后启用）及免费的 OpenStreetMap Nominatim（未填写任何 Key 时自动回退，客户端自动限速 ≤1 req/s）。
 
   * **悬浮摇杆**：支持透明度与尺寸调节、折叠胶囊态，实时调节移动方向、速度与朝向。
 

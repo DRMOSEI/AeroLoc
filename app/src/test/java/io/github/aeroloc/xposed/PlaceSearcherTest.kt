@@ -73,12 +73,32 @@ class PlaceSearcherTest {
                 baiduKey = "baidu-ak"
             )
         )
-        // Missing all keys on Baidu tile source prompts for Baidu key.
+        // Missing all three keys automatically falls back to free OpenStreetMap Nominatim regardless of map tile.
         assertEquals(
-            SearchSource.BAIDU,
+            SearchSource.NOMINATIM,
+            PlaceSearcher.resolveSource(
+                TileProvider.AMAP_STANDARD,
+                SearchProvider.TENCENT,
+                amapKey = "",
+                tencentKey = "",
+                baiduKey = ""
+            )
+        )
+        assertEquals(
+            SearchSource.NOMINATIM,
+            PlaceSearcher.resolveSource(
+                TileProvider.TENCENT_STANDARD,
+                SearchProvider.AMAP,
+                amapKey = "   ",
+                tencentKey = "",
+                baiduKey = ""
+            )
+        )
+        assertEquals(
+            SearchSource.NOMINATIM,
             PlaceSearcher.resolveSource(
                 TileProvider.BAIDU_STANDARD,
-                SearchProvider.TENCENT,
+                SearchProvider.BAIDU,
                 amapKey = "",
                 tencentKey = "",
                 baiduKey = ""

@@ -256,27 +256,17 @@ fun RouteScreen(
                 .padding(horizontal = 16.dp),
             contentPadding = 12.dp
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "地图图源",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                SelectionDropdown(
-                    modifier = Modifier.weight(1f),
-                    options = TileProvider.entries.toList(),
-                    selected = tileProvider,
-                    optionLabel = { it.label },
-                    onSelect = { AeroLocRepository.setTileProvider(it) }
-                )
-            }
-            Spacer(Modifier.height(10.dp))
+            SelectionDropdown(
+                modifier = Modifier.fillMaxWidth(),
+                title = "地图图源",
+                options = TileProvider.entries.toList(),
+                selected = tileProvider,
+                optionLabel = { it.label },
+                onSelect = { AeroLocRepository.setTileProvider(it) },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                clipRounded = true
+            )
+            Spacer(Modifier.height(8.dp))
             MapPickerWebView(
                 latitudeWgs84 = config.latitude,
                 longitudeWgs84 = config.longitude,

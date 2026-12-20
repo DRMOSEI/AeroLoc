@@ -62,7 +62,8 @@ object PlaceSearcher {
         SearchProvider.entries.firstOrNull {
             keyFor(it, amapKey, tencentKey, baiduKey).isNotBlank()
         }?.let { return it.toSource() }
-        return tilePreferred.toSource()
+        // None of the custom keys (AMap / Tencent / Baidu) are configured: automatically fall back to free OSM Nominatim.
+        return SearchSource.NOMINATIM
     }
 
     fun keyFor(

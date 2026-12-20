@@ -338,28 +338,17 @@ fun EngineScreen(
         // 4. Search Provider & Custom API Keys
         CouiGroup(
             title = "搜索与自定义 Key",
-            footer = "Key 仅保存在本机，用于高德 / 腾讯 / 百度地点搜索；未填当前图源 Key 时自动回退到已配置 Key 的搜索源。",
+            footer = "Key 仅保存在本机，用于高德 / 腾讯 / 百度地点搜索；三个 Key 均未填写时自动使用免费的 OpenStreetMap 搜索。",
             colors = pageColors
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                Text(
-                    text = "默认搜索源",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = pageColors.summary
-                )
-                Spacer(Modifier.height(6.dp))
-                SelectionDropdown(
-                    modifier = Modifier.fillMaxWidth(),
-                    options = SearchProvider.entries.toList(),
-                    selected = defaultSearchProvider,
-                    optionLabel = { it.label },
-                    onSelect = { AeroLocRepository.setDefaultSearchProvider(it) }
-                )
-            }
+            SelectionDropdown(
+                modifier = Modifier.fillMaxWidth(),
+                title = "默认搜索源",
+                options = SearchProvider.entries.toList(),
+                selected = defaultSearchProvider,
+                optionLabel = { it.label },
+                onSelect = { AeroLocRepository.setDefaultSearchProvider(it) }
+            )
             CouiDivider()
             Column(
                 modifier = Modifier

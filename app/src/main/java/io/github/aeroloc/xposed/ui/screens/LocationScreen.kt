@@ -490,23 +490,19 @@ fun LocationScreen(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = "地图图源",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
             Spacer(Modifier.height(6.dp))
             SelectionDropdown(
                 modifier = Modifier.fillMaxWidth(),
+                title = "地图图源",
                 options = TileProvider.entries,
                 selected = tileProvider,
                 optionLabel = { it.label },
-                onSelect = { AeroLocRepository.setTileProvider(it) }
+                onSelect = { AeroLocRepository.setTileProvider(it) },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                clipRounded = true
             )
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             MapPickerWebView(
                 latitudeWgs84 = config.latitude,
                 longitudeWgs84 = config.longitude,
@@ -752,15 +748,22 @@ fun LocationScreen(
         title = "收藏当前坐标",
         message = String.format(Locale.US, "%s: %.6f, %.6f", coordSystem.label, displayPt.lat, displayPt.lng),
         content = {
-            UnderlinedTextField(
-                value = favNameDraft,
-                onValueChange = { favNameDraft = it },
-                placeholder = "输入地点名称，例如 公司 / 东京塔",
-                minLines = 1,
-                maxLines = 1,
-                contentPadding = PaddingValues(vertical = 10.dp)
-            )
-            Spacer(Modifier.height(14.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = CouiDialogDefaults.contentPadding)
+            ) {
+                UnderlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = favNameDraft,
+                    onValueChange = { favNameDraft = it },
+                    placeholder = "输入地点名称，例如 公司 / 东京塔",
+                    minLines = 1,
+                    maxLines = 1,
+                    contentPadding = PaddingValues(vertical = 10.dp)
+                )
+                Spacer(Modifier.height(14.dp))
+            }
         },
         confirmAction = CouiDialogAction(
             text = "保存",
