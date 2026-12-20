@@ -24,39 +24,32 @@
 
   * 基于 `CallerIdentity` 与 `Binder.getCallingUid()` 在系统服务侧实现精细的 **Per-App 分应用伪装** 与 **单应用独立坐标覆盖**。
  
-  * 支持自定义地图提供商Key（百度，高德，腾讯）
 
 * **全链路系统级定位拦截**
 
   * 覆盖 `LocationProviderManager` / `LocationManagerService` 的 `getLastLocation`、`getCurrentLocation`、`onReportLocation`、`acceptLocationChange` 以及最终出站总闸 `LocationTransport.deliverOnLocationChanged`。
 
-  * 主动调用 libxposed API 102 `deoptimize()` 防止 Android 15–17 ART 内联跳过 Hook。
-
   * 内置 `FixPusher` 主动推帧机制，支持注册后首帧秒推与持续 1 Hz 补偿推送，解决室内无真实 GPS 信号或原地静止被系统过滤器丢弃的问题。
 
 * **多维度反纠偏与融合定位穿透**
 
-  * **基站反纠偏**：拦截 `PhoneInterfaceManager`（`getAllCellInfo` / `getCellLocation` / `requestCellInfoUpdate`）与 `TelephonyRegistry` 位置权限校验。
+  * **基站反纠偏**：拦截基站位置权限校验。
 
-  * **Wi-Fi 防定位**：动态追踪 Android 11+ APEX 独立 ClassLoader 下的 `WifiServiceImpl`，拦截 `getScanResults` 并抹除 `getConnectionInfo` 中的真实 BSSID/SSID。
+  * **Wi-Fi 防定位**：动态追踪 Android 11+ APEX 独立 ClassLoader 下的 `WifiServiceImpl`，拦截并抹除真实 BSSID/SSID。
 
-  * **GNSS 原始数据过滤**：过滤目标应用的 `GnssNmeaProvider`、`GnssStatusProvider`、`GnssMeasurementsProvider` 回调，避免真实星历与伪造坐标冲突。
+  * **GNSS 原始数据过滤**：过滤目标应用的回调，避免真实星历与伪造坐标冲突。
 
   * **融合定位穿透（GMS / 系统 NLP）**：可选同步伪装 GMS 与 OEM 系统网络定位服务（如 `com.google.android.gms`、`com.oplus.location`、`com.amap.android.location` 等），在不 Hook 目标应用的前提下阻断融合定位旁路。
 
 * **实时移动模拟与自由选点**
 
-  * **免费交互式地图**：内置 Leaflet 离线网格兜底、1:1 地图与下拉图源切换（高德 GCJ-02 / 腾讯 GCJ-02 / 百度 BD-09 / OpenStreetMap）、WGS-84 与 GCJ-02 / BD-09 自动纠偏转换；搜索支持高德、腾讯、百度 WebService（需在「引擎」页填写自定义 Key，缺省回退已配置搜索源）及 Nominatim（客户端自动限速 ≤1 req/s）。
+  * **免费交互式地图**：内置 Leaflet 离线网格兜底、1:1 地图与下拉图源切换（高德 GCJ-02 / 腾讯 GCJ-02 / 百度 BD-09 / OpenStreetMap）、WGS-84 与 GCJ-02 / BD-09 自动纠偏转换；搜索支持高德、腾讯、百度 WebService（需在「引擎」页填写自定义 Key）及 Nominatim（客户端自动限速 ≤1 req/s）。
 
   * **悬浮摇杆**：支持透明度与尺寸调节、折叠胶囊态，实时调节移动方向、速度与朝向。
 
   * **轨迹模拟**：支持多航点规划、步行/跑步/骑行/驾车速度预设，以及单次、循环、往返三种模式，与摇杆共享移动仲裁器避免并发写冲突。
 
-* **SELinux Enforcing 安全与 API 102 原子热重载**
-
-  * 依托 `libxposed` `RemotePreferences` 以单键原子 JSON 快照（`config_snapshot_v1` / `live_packet_v1`）与单调递增 `revision` 同步配置，不修改全局文件权限，不关闭 SELinux。
-
-  * 完整实现 `onHotReloading` / `onHotReloaded`、`getRunningTargets()` 与 `HookHandle.replaceHook()`，更新模块或调整引擎后可一键热重载，自动重建存量定位注册表。
+  * **支持自定义地图提供商**
 
 ## 环境要求
 
@@ -72,15 +65,15 @@
 
 2. 打开 Xposed 管理器，启用 **AeroLoc**。
 
-3. **配置作用域（非常重要）**：
+3. **配置作用域**：
 
-   * ✅ 勾选 **系统框架 (`system`)** —— 必选（注意：libxposed API 101/102 中 `system_server` 对应 `system`，而非 `android`）
+   * 勾选 **系统框架 (`system`)** 
 
-   * ✅ 勾选 **电话服务 (`com.android.phone`)** —— 推荐（用于基站反纠偏）
+   * 勾选 **电话服务 (`com.android.phone`)** （用于基站反纠偏）
 
-   * ❌ **不要勾选**任何第三方目标应用
+   *  **无需勾选**任何第三方目标应用
 
-4. 首次启用后**重启设备**（后续升级支持在「引擎」页一键热重载，无需重启）。
+4. 首次启用后**重启设备**（后续升级可热重载，无需重启）。
 
 5. 打开 AeroLoc：
 
@@ -90,15 +83,6 @@
 
    * 在 **轨迹** 页规划路线，在 **引擎** 页查看实时进程状态、执行热重载、开关基站 / Wi-Fi / GNSS / 融合定位穿透等系统级反纠偏开关，并设置默认搜索源与高德 / 腾讯 / 百度地图 Key（Key 仅保存在本机）。
 
-## 架构说明与已知限制
-
-* **共享 UID / 批量融合请求**：在零注入第三方应用的前提下，`system_server` 侧以 `CallerIdentity` 与 `PackageManager.getPackagesForUid(uid)` 识别调用方。若多个应用共享同一 `sharedUserId` 且未携带明确 `callingPackage`，或 GMS 将多个客户端合并为同一批量定位请求，系统框架侧无法在不 Hook 客户端进程的情况下逐一拆分。
-
-* **基站反纠偏副作用**：开启「基站反纠偏」时，目标应用依赖位置权限的 `TelephonyCallback` 基站/服务状态回调会被一并抑制。
-
-* **`system_server` 软重启自动熔断保护**：自 `v1.0.3` 起，若模块在系统开机 90 秒后于新启动的 `system_server` 进程中加载（疑似 `system_server` 崩溃触发了软重启），AeroLoc 会自动触发保险丝将定位注入临时挂起，防止陷入无限软重启循环；在 AeroLoc App 内切换一次总开关、修改任意配置或执行一次热重载即可自动解除并恢复。
-
-* **Vector 框架版本建议**：若使用 Vector（`libxposed` API 102），建议升级至 `canary-3120+`（包含上游 LSPlant `#1111` 修复及 Android 17 兼容修复）。对于 `< 3120` 的旧版 Vector，AeroLoc 会自动跳过 `deoptimize()` 并内置冷启动延迟自愈挂载以保障稳定性。
 
 ## 从源码构建
 
@@ -133,12 +117,6 @@ keyAlias=your-key-alias
 keyPassword=your-key-password
 ```
 
-### GitHub Actions
-
-* **Build: Debug**（`.github/workflows/build-debug.yml`）：push / PR / 手动触发，运行单元测试并构建 Debug APK 上传为 Artifact。
-
-* **Build: Release**（`.github/workflows/build-release.yml`）：推送 `v*` tag 或手动触发，使用仓库 Secrets `KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD` 签名构建 Release APK；tag 触发时自动创建 GitHub Release 并附加 APK。
-
 ## 权限说明
 
 * `QUERY_ALL_PACKAGES`：仅在本地「应用」页列出已安装应用以便选择目标包名与独立坐标，不会上传任何应用列表或位置数据。
@@ -147,7 +125,7 @@ keyPassword=your-key-password
 
 * `INTERNET` / `ACCESS_NETWORK_STATE`：仅用于地图选点器加载高德 / 腾讯 / 百度 / OpenStreetMap 瓦片及高德 / 腾讯 / 百度 / Nominatim 地点搜索。
 
-* `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`：仅在手动点击地图下方「真实位置」按钮时单次读取本机真实位置，不上传、不持续追踪。
+* `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`：仅在手动点击地图下方「真实位置」按钮时单次读取本机真实位置，不上传个人信息
 
 ## 致谢与合规声明
 
