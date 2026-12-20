@@ -57,8 +57,8 @@ fun AeroLocApp() {
     AeroLocTheme(darkModeOverride = darkModeOverride) {
         val pageBackground = CouiPageDefaults.themeColors().background
 
-        // Opaque root container for ProvideCouiMenuBackdrop
-        ProvideCouiMenuBackdrop { windowSource ->
+        // Opaque root container for ProvideCouiMenuBackdrop (only isolate to offscreen when a menu/dialog is active)
+        ProvideCouiMenuBackdrop(isolateContent = false) { windowSource ->
             Box(
                 modifier = Modifier
                     .fillMaxSize()

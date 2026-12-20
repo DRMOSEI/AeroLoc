@@ -40,8 +40,8 @@ android {
         applicationId = "io.github.tomorisuki2333.fakelocation"
         minSdk = 31
         targetSdk = 37
-        versionCode = 10400
-        versionName = "1.0.4"
+        versionCode = 10501
+        versionName = "1.0.5"
     }
 
     signingConfigs {
@@ -116,7 +116,6 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.dynamicanimation)
-    implementation(libs.androidx.webkit)
     implementation(libs.kotlinx.coroutines.android)
 
     testImplementation(libs.junit)

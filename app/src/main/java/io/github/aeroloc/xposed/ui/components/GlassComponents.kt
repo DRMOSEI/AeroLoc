@@ -1,20 +1,17 @@
 package io.github.aeroloc.xposed.ui.components
 
-import android.annotation.SuppressLint
-import android.graphics.Color as AndroidColor
-import android.view.MotionEvent
-import android.view.ViewGroup
-import android.webkit.JavascriptInterface
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +31,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -41,23 +40,47 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.webkit.WebViewAssetLoader
+import androidx.compose.ui.unit.sp
 import com.itos.coui.theme.CouiTheme
 import io.github.aeroloc.xposed.model.CoordTransform
 import io.github.aeroloc.xposed.model.CoordValidator
-import io.github.aeroloc.xposed.model.LatLng
+import io.github.aeroloc.xposed.model.MapProjection
 import io.github.aeroloc.xposed.model.RouteWaypoint
 import io.github.aeroloc.xposed.model.TileProvider
 import io.github.aeroloc.xposed.ui.theme.AtmosphericTokens
-import java.util.Locale
-
-private const val APP_ASSETS_HOST = "appassets.androidplatform.net"
-private const val APP_ASSETS_BASE_URL = "https://$APP_ASSETS_HOST/assets/"
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.pow
 
 /**
  * Clean opaque Mineral Ceramic (Light) / Obsidian (Dark) canvas.
@@ -154,78 +177,123 @@ fun StatusPill(
     }
 }
 
-class MapJsBridge(
-    private val onTapWgs84: (Double, Double) -> Unit,
-    private val onTileStatusChanged: (Boolean) -> Unit = {}
-) {
-    @JavascriptInterface
-    fun onMapTap(lat: Double, lng: Double, isGcj02: Boolean) {
-        onMapTapCoord(lat, lng, if (isGcj02) 1 else 0)
+/**
+ * Shared in-memory LRU tile cache + bounded IO fetcher used across LocationScreen and RouteScreen.
+ * Eliminates WebView startup delay and Android 17 / COUI offscreen GraphicsLayer clipping bugs.
+ */
+private object MapTileStore {
+    private const val USER_AGENT = "AeroLoc/1.0 (Android Location Tool)"
+    private const val MAX_CACHED_TILES = 128
+    private const val RETRY_COOLDOWN_MS = 8_000L
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val fetchPermits = Semaphore(6)
+    private val cache = object : LruCache<String, ImageBitmap>(MAX_CACHED_TILES) {}
+    private val inFlight = ConcurrentHashMap.newKeySet<String>()
+    private val failedAtMs = ConcurrentHashMap<String, Long>()
+    private val consecutiveErrors = ConcurrentHashMap<TileProvider, AtomicInteger>()
+
+    val revision = mutableIntStateOf(0)
+    val providerHasError = mutableStateOf<Map<TileProvider, Boolean>>(emptyMap())
+
+    private fun tileKey(provider: TileProvider, z: Int, tx: Int, ty: Int): String {
+        val normX = if (provider.usesBd09) tx else Math.floorMod(tx, 1 shl z)
+        return "${provider.id}/$z/$normX/$ty"
     }
 
-    @JavascriptInterface
-    fun onMapTapCoord(lat: Double, lng: Double, coordMode: Int) {
-        if (!CoordValidator.isValidLat(lat) || !CoordValidator.isValidLng(lng)) return
-        val wgs = when (coordMode) {
-            1 -> CoordTransform.gcj02ToWgs84(lat, lng)
-            2 -> CoordTransform.bd09ToWgs84(lat, lng)
-            else -> LatLng(lat, lng)
+    fun getCached(provider: TileProvider, z: Int, tx: Int, ty: Int): ImageBitmap? {
+        return synchronized(cache) {
+            cache.get(tileKey(provider, z, tx, ty))
         }
-        if (!CoordValidator.isValidLat(wgs.lat) || !CoordValidator.isValidLng(wgs.lng)) return
-        onTapWgs84(wgs.lat, wgs.lng)
     }
 
-    @JavascriptInterface
-    fun onTileStatus(hasError: Boolean) {
-        onTileStatusChanged(hasError)
-    }
-}
+    fun requestTile(provider: TileProvider, z: Int, tx: Int, ty: Int) {
+        val url = MapProjection.buildTileUrl(provider, z, tx, ty) ?: return
+        val key = tileKey(provider, z, tx, ty)
+        if (getCached(provider, z, tx, ty) != null) return
+        val lastFail = failedAtMs[key]
+        if (lastFail != null && System.currentTimeMillis() - lastFail < RETRY_COOLDOWN_MS) return
+        if (!inFlight.add(key)) return
 
-private fun wgs84ToTilePoint(lat: Double, lng: Double, tileProvider: TileProvider): LatLng = when {
-    tileProvider.usesBd09 -> CoordTransform.wgs84ToBd09(lat, lng)
-    tileProvider.usesGcj02 -> CoordTransform.wgs84ToGcj02(lat, lng)
-    else -> LatLng(lat, lng)
-}
-
-private fun formatWaypointsJs(waypoints: List<RouteWaypoint>, tileProvider: TileProvider): String {
-    return buildString {
-        append("[")
-        var written = 0
-        waypoints.forEach { wp ->
-            if (!CoordValidator.isValidLat(wp.latitude) || !CoordValidator.isValidLng(wp.longitude)) {
-                return@forEach
+        scope.launch {
+            try {
+                val bmp = fetchPermits.withPermit { downloadTile(url) }
+                if (bmp != null) {
+                    synchronized(cache) { cache.put(key, bmp) }
+                    failedAtMs.remove(key)
+                    consecutiveErrors.computeIfAbsent(provider) { AtomicInteger(0) }.set(0)
+                    updateErrorFlag(provider, false)
+                    launch(Dispatchers.Main.immediate) {
+                        revision.intValue = revision.intValue + 1
+                    }
+                } else {
+                    failedAtMs[key] = System.currentTimeMillis()
+                    val count = consecutiveErrors.computeIfAbsent(provider) { AtomicInteger(0) }.incrementAndGet()
+                    if (count >= 3) {
+                        updateErrorFlag(provider, true)
+                    }
+                }
+            } finally {
+                inFlight.remove(key)
             }
-            if (written > 0) append(",")
-            val pt = wgs84ToTilePoint(wp.latitude, wp.longitude, tileProvider)
-            append(String.format(Locale.US, "[%.6f,%.6f]", pt.lat, pt.lng))
-            written++
         }
-        append("]")
+    }
+
+    private fun updateErrorFlag(provider: TileProvider, hasError: Boolean) {
+        if (providerHasError.value[provider] == hasError) return
+        scope.launch(Dispatchers.Main.immediate) {
+            val current = providerHasError.value
+            if (current[provider] != hasError) {
+                providerHasError.value = current + (provider to hasError)
+            }
+        }
+    }
+
+    private fun downloadTile(urlString: String): ImageBitmap? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", "image/png,image/webp,image/*;q=0.9,*/*;q=0.8")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val bytes = conn.inputStream.use { it.readBytes() }
+            if (bytes.isEmpty()) return null
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
     }
 }
 
 class MapZoomController {
-    private var webView: WebView? = null
+    private var onZoomDelta: ((Double) -> Unit)? = null
 
-    internal fun attach(view: WebView?) {
-        webView = view
+    internal fun attach(handler: ((Double) -> Unit)?) {
+        onZoomDelta = handler
     }
 
     fun zoomIn() {
-        webView?.evaluateJavascript("if(window.zoomIn){window.zoomIn();}", null)
+        onZoomDelta?.invoke(1.0)
     }
 
     fun zoomOut() {
-        webView?.evaluateJavascript("if(window.zoomOut){window.zoomOut();}", null)
+        onZoomDelta?.invoke(-1.0)
     }
 }
 
 /**
- * Interactive Leaflet WebView map picker hardened with WebViewAssetLoader, strict CSP,
- * disabled file/content access, navigation blocking, decoupled marker vs. route JS updates,
- * tile error offline banner, and tile provider attribution.
+ * 120fps native Jetpack Compose GPU Canvas interactive tile map picker.
+ * Supports AMap (GCJ-02), Tencent (GCJ-02 TMS), Baidu (BD-09 Clarke-1866 Mercator), and OSM (WGS-84),
+ * with drag panning, pinch-to-zoom, single-tap coordinate picking, offline grid fallback,
+ * shared cross-tab tile caching, and full compatibility with COUI frosted glass backdrops.
  */
-@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 fun MapPickerWebView(
     latitudeWgs84: Double,
@@ -239,65 +307,50 @@ fun MapPickerWebView(
     zoomController: MapZoomController? = null,
     modifier: Modifier = Modifier
 ) {
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var loadError by remember { mutableStateOf(false) }
-    var tileError by remember { mutableStateOf(false) }
-
-    val effectiveTile = tileProvider
-
+    val density = LocalDensity.current.density
     val safeLat = CoordValidator.sanitizeLat(latitudeWgs84)
     val safeLng = CoordValidator.sanitizeLng(longitudeWgs84)
 
-    val mapPoint = remember(safeLat, safeLng, effectiveTile) {
-        wgs84ToTilePoint(safeLat, safeLng, effectiveTile)
-    }
+    var centerLat by remember { mutableDoubleStateOf(safeLat) }
+    var centerLng by remember { mutableDoubleStateOf(safeLng) }
+    var zoom by remember { mutableDoubleStateOf(13.0) }
+    var hasInitializedCenter by remember { mutableStateOf(false) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
+    val latestTileProvider by rememberUpdatedState(tileProvider)
     val latestOnMapTap by rememberUpdatedState(onMapTapWgs84)
-    val latestMapPoint by rememberUpdatedState(mapPoint)
-    val latestWaypoints by rememberUpdatedState(waypoints)
-    val latestEffectiveTile by rememberUpdatedState(effectiveTile)
+    val latestCanvasSize by rememberUpdatedState(canvasSize)
 
-    val htmlContent = remember(effectiveTile, isDark) {
-        buildLeafletHtml(effectiveTile, isDark)
+    // Keep zoom within provider bounds when switching tile providers
+    LaunchedEffect(tileProvider) {
+        val minZ = MapProjection.minZoom(tileProvider).toDouble()
+        val maxZ = MapProjection.maxZoom(tileProvider).toDouble()
+        zoom = zoom.coerceIn(minZ, maxZ)
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            zoomController?.attach(null)
-            webViewRef?.let { wv ->
-                runCatching {
-                    wv.removeJavascriptInterface("AeroLocBridge")
-                    wv.stopLoading()
-                    wv.destroy()
-                }
-            }
-            webViewRef = null
+    // Auto-center on initial load or large coordinate jumps (> 1500m, e.g., search / real locate / favorite)
+    LaunchedEffect(safeLat, safeLng) {
+        if (!hasInitializedCenter || CoordTransform.haversineMeters(centerLat, centerLng, safeLat, safeLng) > 1500.0) {
+            centerLat = safeLat
+            centerLng = safeLng
+            hasInitializedCenter = true
         }
     }
 
-    // Decoupled live marker update (500ms ticks do NOT tear down or redraw route layers)
-    LaunchedEffect(mapPoint, webViewRef) {
-        val wv = webViewRef ?: return@LaunchedEffect
-        val js = String.format(
-            Locale.US,
-            "if(window.updateMarker){window.updateMarker(%.6f, %.6f);}else{window.__pendingMarker=[%.6f,%.6f];}",
-            mapPoint.lat,
-            mapPoint.lng,
-            mapPoint.lat,
-            mapPoint.lng
-        )
-        wv.evaluateJavascript(js, null)
+    DisposableEffect(zoomController) {
+        zoomController?.attach { delta ->
+            val provider = latestTileProvider
+            val minZ = MapProjection.minZoom(provider).toDouble()
+            val maxZ = MapProjection.maxZoom(provider).toDouble()
+            zoom = (floor(zoom + 0.5) + delta).coerceIn(minZ, maxZ)
+        }
+        onDispose {
+            zoomController?.attach(null)
+        }
     }
 
-    // Decoupled route update (runs ONLY when waypoints list or tile coordinate system changes)
-    LaunchedEffect(waypoints, effectiveTile, webViewRef) {
-        val wv = webViewRef ?: return@LaunchedEffect
-        val wpJson = formatWaypointsJs(waypoints, effectiveTile)
-        wv.evaluateJavascript(
-            "if(window.updateRoute){window.updateRoute($wpJson);}else{window.__pendingRoute=$wpJson;}",
-            null
-        )
-    }
+    val tileRevision = MapTileStore.revision.intValue
+    val tileError = MapTileStore.providerHasError.value[tileProvider] == true
 
     val mapShape = RoundedCornerShape(18.dp)
     val mapBorderColor = if (isDark) {
@@ -305,6 +358,10 @@ fun MapPickerWebView(
     } else {
         MaterialTheme.colorScheme.outlineVariant
     }
+    val mapBgColor = if (isDark) Color(0xFF161618) else Color(0xFFF8F9FB)
+    val gridLineColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF007AFF).copy(alpha = 0.10f)
+    val accentColor = if (isDark) Color(0xFF2B8EFF) else Color(0xFF007AFF)
+    val waypointColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
     val overlayScrim = if (isDark) Color(0xE60A0C0B) else Color(0xEBFFFFFF)
     val overlayTextColor = if (isDark) AtmosphericTokens.DarkOnSurface else AtmosphericTokens.LightOnSurface
     val warnColor = AtmosphericTokens.statusWarning(isDark)
@@ -312,132 +369,237 @@ fun MapPickerWebView(
     Box(
         modifier = modifier
             .clip(mapShape)
+            .background(mapBgColor)
             .border(0.75.dp, mapBorderColor, mapShape)
+            .onSizeChanged { canvasSize = it }
+            .pointerInput(density) {
+                val tapSlop = viewConfiguration.touchSlop * 0.65f
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    var hasDragged = false
+                    var wasMultiTouch = false
+
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+
+                        val provider = latestTileProvider
+                        val size = latestCanvasSize
+                        val halfW = size.width / 2.0
+                        val halfH = size.height / 2.0
+
+                        if (pressed.size >= 2) {
+                            wasMultiTouch = true
+                            hasDragged = true
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = true)
+                            if (size.width > 0 && size.height > 0 && zoomChange.isFinite() && zoomChange > 0f) {
+                                val oldZ = zoom
+                                val minZ = MapProjection.minZoom(provider).toDouble()
+                                val maxZ = MapProjection.maxZoom(provider).toDouble()
+                                val newZ = (oldZ + ln(zoomChange.toDouble()) / ln(2.0)).coerceIn(minZ, maxZ)
+
+                                val oldCenterWorld = MapProjection.wgs84ToWorldCss(centerLat, centerLng, oldZ, provider)
+                                val anchorCssX = oldCenterWorld.x + (centroid.x - halfW) / density
+                                val anchorCssY = oldCenterWorld.y + (centroid.y - halfH) / density
+                                val scaleRatio = 2.0.pow(newZ - oldZ)
+                                val newAnchorX = anchorCssX * scaleRatio
+                                val newAnchorY = anchorCssY * scaleRatio
+                                val newCenterCssX = newAnchorX - (centroid.x - halfW + panChange.x) / density
+                                val newCenterCssY = newAnchorY - (centroid.y - halfH + panChange.y) / density
+                                val newCenter = MapProjection.worldCssToWgs84(newCenterCssX, newCenterCssY, newZ, provider)
+                                if (CoordValidator.isValidLat(newCenter.lat) && CoordValidator.isValidLng(newCenter.lng)) {
+                                    zoom = newZ
+                                    centerLat = newCenter.lat
+                                    centerLng = newCenter.lng
+                                }
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else if (!wasMultiTouch) {
+                            val change = pressed[0]
+                            val delta = change.positionChange()
+                            val dragVec = if (!hasDragged) {
+                                if ((change.position - downPos).getDistance() > tapSlop) {
+                                    hasDragged = true
+                                    change.position - downPos
+                                } else {
+                                    Offset.Zero
+                                }
+                            } else {
+                                delta
+                            }
+                            if (hasDragged) {
+                                if (dragVec != Offset.Zero) {
+                                    val oldCenterWorld = MapProjection.wgs84ToWorldCss(centerLat, centerLng, zoom, provider)
+                                    val newCenterCssX = oldCenterWorld.x - dragVec.x / density
+                                    val newCenterCssY = oldCenterWorld.y - dragVec.y / density
+                                    val newCenter = MapProjection.worldCssToWgs84(newCenterCssX, newCenterCssY, zoom, provider)
+                                    if (CoordValidator.isValidLat(newCenter.lat) && CoordValidator.isValidLng(newCenter.lng)) {
+                                        centerLat = newCenter.lat
+                                        centerLng = newCenter.lng
+                                    }
+                                }
+                                change.consume()
+                            }
+                        }
+                    }
+
+                    if (!hasDragged && !wasMultiTouch) {
+                        val size = latestCanvasSize
+                        if (size.width > 0 && size.height > 0) {
+                            val provider = latestTileProvider
+                            val centerWorld = MapProjection.wgs84ToWorldCss(centerLat, centerLng, zoom, provider)
+                            val tapCssX = centerWorld.x + (downPos.x - size.width / 2.0) / density
+                            val tapCssY = centerWorld.y + (downPos.y - size.height / 2.0) / density
+                            val tappedWgs = MapProjection.worldCssToWgs84(tapCssX, tapCssY, zoom, provider)
+                            if (CoordValidator.isValidLat(tappedWgs.lat) && CoordValidator.isValidLng(tappedWgs.lng)) {
+                                latestOnMapTap(tappedWgs.lat, tappedWgs.lng)
+                            }
+                        }
+                    }
+                }
+            }
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                val assetLoader = WebViewAssetLoader.Builder()
-                    .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(ctx))
-                    .build()
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            // Observe tileRevision so newly fetched tiles trigger immediate GPU redraw
+            @Suppress("UNUSED_EXPRESSION")
+            tileRevision
 
-                WebView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    setBackgroundColor(
-                        if (isDark) AndroidColor.parseColor("#161618")
-                        else AndroidColor.parseColor("#F8F9FB")
-                    )
-                    tag = "${effectiveTile.id}_$isDark" 
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.allowFileAccess = false
-                    settings.allowContentAccess = false
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            val widthPx = size.width
+            val heightPx = size.height
+            if (widthPx <= 0f || heightPx <= 0f) return@Canvas
 
-                    setOnTouchListener { v, event ->
-                        when (event.actionMasked) {
-                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                                v.parent?.requestDisallowInterceptTouchEvent(true)
-                            }
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                v.parent?.requestDisallowInterceptTouchEvent(false)
+            val halfW = widthPx / 2.0
+            val halfH = heightPx / 2.0
+            val minZ = MapProjection.minZoom(tileProvider)
+            val maxZ = MapProjection.maxZoom(tileProvider)
+            val clampedZoom = zoom.coerceIn(minZ.toDouble(), maxZ.toDouble())
+            val tileZ = floor(clampedZoom).toInt().coerceIn(minZ, maxZ)
+            val zoomScale = 2.0.pow(clampedZoom - tileZ)
+            val tileDrawPx = MapProjection.TILE_SIZE * density * zoomScale
+
+            val centerWorldAtTileZ = MapProjection.wgs84ToWorldCss(centerLat, centerLng, tileZ.toDouble(), tileProvider)
+            val halfCssW = (halfW / density) / zoomScale
+            val halfCssH = (halfH / density) / zoomScale
+
+            val minTx = floor((centerWorldAtTileZ.x - halfCssW) / MapProjection.TILE_SIZE).toInt()
+            val maxTx = floor((centerWorldAtTileZ.x + halfCssW) / MapProjection.TILE_SIZE).toInt()
+            val minTy = floor((centerWorldAtTileZ.y - halfCssH) / MapProjection.TILE_SIZE).toInt()
+            val maxTy = floor((centerWorldAtTileZ.y + halfCssH) / MapProjection.TILE_SIZE).toInt()
+
+            // 1. Offline coordinate grid + raster tiles
+            val gridStrokePx = 1f
+            for (ty in minTy..maxTy) {
+                for (tx in minTx..maxTx) {
+                    val leftF = (halfW + (tx * MapProjection.TILE_SIZE - centerWorldAtTileZ.x) * density * zoomScale).toFloat()
+                    val topF = (halfH + (ty * MapProjection.TILE_SIZE - centerWorldAtTileZ.y) * density * zoomScale).toFloat()
+                    val leftI = floor(leftF).toInt()
+                    val topI = floor(topF).toInt()
+                    val rightI = ceil(leftF + tileDrawPx.toFloat()).toInt()
+                    val bottomI = ceil(topF + tileDrawPx.toFloat()).toInt()
+                    val dstSize = IntSize((rightI - leftI).coerceAtLeast(1), (bottomI - topI).coerceAtLeast(1))
+
+                    val tileBitmap = MapTileStore.getCached(tileProvider, tileZ, tx, ty)
+                    if (tileBitmap != null) {
+                        drawImage(
+                            image = tileBitmap,
+                            dstOffset = IntOffset(leftI, topI),
+                            dstSize = dstSize,
+                            filterQuality = FilterQuality.Low
+                        )
+                    } else {
+                        // Draw subtle offline grid cell first
+                        val step = tileDrawPx.toFloat() / 4f
+                        for (g in 0..3) {
+                            val gx = leftF + g * step
+                            val gy = topF + g * step
+                            drawLine(gridLineColor, Offset(gx, topF), Offset(gx, topF + tileDrawPx.toFloat()), gridStrokePx)
+                            drawLine(gridLineColor, Offset(leftF, gy), Offset(leftF + tileDrawPx.toFloat(), gy), gridStrokePx)
+                        }
+
+                        // Instant parent-tile placeholder while higher-resolution tile loads
+                        if (tileZ > minZ) {
+                            val parentZ = tileZ - 1
+                            val ptx = Math.floorDiv(tx, 2)
+                            val pty = Math.floorDiv(ty, 2)
+                            val parentBmp = MapTileStore.getCached(tileProvider, parentZ, ptx, pty)
+                            if (parentBmp != null) {
+                                val subX = Math.floorMod(tx, 2)
+                                val subY = Math.floorMod(ty, 2)
+                                val halfBmpW = (parentBmp.width / 2).coerceAtLeast(1)
+                                val halfBmpH = (parentBmp.height / 2).coerceAtLeast(1)
+                                drawImage(
+                                    image = parentBmp,
+                                    srcOffset = IntOffset(subX * halfBmpW, subY * halfBmpH),
+                                    srcSize = IntSize(halfBmpW, halfBmpH),
+                                    dstOffset = IntOffset(leftI, topI),
+                                    dstSize = dstSize,
+                                    filterQuality = FilterQuality.Low
+                                )
                             }
                         }
-                        false
+
+                        MapTileStore.requestTile(tileProvider, tileZ, tx, ty)
                     }
-
-                    addJavascriptInterface(
-                        MapJsBridge(
-                            onTapWgs84 = { lat, lng ->
-                                post { latestOnMapTap(lat, lng) }
-                            },
-                            onTileStatusChanged = { hasError ->
-                                post { tileError = hasError }
-                            }
-                        ),
-                        "AeroLocBridge"
-                    )
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest
-                        ): WebResourceResponse? {
-                            return assetLoader.shouldInterceptRequest(request.url)
-                        }
-
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            // Block all navigation outside appassets.androidplatform.net
-                            return request?.url?.host != APP_ASSETS_HOST
-                        }
-
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            val curPt = latestMapPoint
-                            val wpJson = formatWaypointsJs(latestWaypoints, latestEffectiveTile)
-                            val markerJs = String.format(
-                                Locale.US,
-                                "if(window.updateMarker){window.updateMarker(%.6f, %.6f);}",
-                                curPt.lat,
-                                curPt.lng
-                            )
-                            view?.evaluateJavascript(markerJs, null)
-                            view?.evaluateJavascript("if(window.updateRoute){window.updateRoute($wpJson);}", null)
-                        }
-
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: WebResourceError?
-                        ) {
-                            if (request?.isForMainFrame == true) {
-                                loadError = true
-                            }
-                        }
-                    }
-                    loadDataWithBaseURL(APP_ASSETS_BASE_URL, htmlContent, "text/html", "UTF-8", null)
-                    webViewRef = this
-                    zoomController?.attach(this)
-                }
-            },
-            update = { wv ->
-                val expectedTag = "${effectiveTile.id}_$isDark"
-                if (wv.tag != expectedTag) {
-                    wv.tag = expectedTag
-                    loadError = false
-                    tileError = false
-                    wv.loadDataWithBaseURL(APP_ASSETS_BASE_URL, htmlContent, "text/html", "UTF-8", null)
                 }
             }
-        )
 
-        if (loadError) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(overlayScrim)
-                    .padding(16.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "地图瓦片离线不可用，可直接通过下方经纬度输入框精确设定坐标。",
-                    color = overlayTextColor,
-                    style = MaterialTheme.typography.bodyMedium
-                )
+            // Helper to project any WGS-84 point to current canvas screen coordinates
+            val centerWorldNow = MapProjection.wgs84ToWorldCss(centerLat, centerLng, clampedZoom, tileProvider)
+            fun wgs84ToScreen(lat: Double, lng: Double): Offset {
+                val wp = MapProjection.wgs84ToWorldCss(lat, lng, clampedZoom, tileProvider)
+                val sx = (halfW + (wp.x - centerWorldNow.x) * density).toFloat()
+                val sy = (halfH + (wp.y - centerWorldNow.y) * density).toFloat()
+                return Offset(sx, sy)
             }
+
+            // 2. Route polyline + waypoint dots
+            if (waypoints.isNotEmpty()) {
+                val points = waypoints.mapNotNull { wp ->
+                    if (CoordValidator.isValidLat(wp.latitude) && CoordValidator.isValidLng(wp.longitude)) {
+                        wgs84ToScreen(wp.latitude, wp.longitude)
+                    } else null
+                }
+                if (points.size >= 2) {
+                    val path = Path().apply {
+                        moveTo(points[0].x, points[0].y)
+                        for (i in 1 until points.size) {
+                            lineTo(points[i].x, points[i].y)
+                        }
+                    }
+                    drawPath(
+                        path = path,
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = Stroke(width = 5.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    drawPath(
+                        path = path,
+                        color = accentColor.copy(alpha = 0.94f),
+                        style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                }
+                points.forEach { pt ->
+                    drawCircle(color = Color.White, radius = 6.5.dp.toPx(), center = pt)
+                    drawCircle(color = waypointColor, radius = 4.8.dp.toPx(), center = pt)
+                }
+            }
+
+            // 3. Current location marker
+            val markerOffset = wgs84ToScreen(safeLat, safeLng)
+            drawCircle(color = accentColor.copy(alpha = 0.22f), radius = 14.dp.toPx(), center = markerOffset)
+            drawCircle(color = Color.White, radius = 9.dp.toPx(), center = markerOffset)
+            drawCircle(color = accentColor, radius = 6.5.dp.toPx(), center = markerOffset)
         }
 
         // Compact offline / tile-unavailable hint pill (auto-hides once tiles load)
-        if (tileError && !loadError) {
+        if (tileError) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .padding(horizontal = 12.dp, vertical = 26.dp)
                     .then(
                         if (onCycleTileProvider != null) {
                             Modifier.clickable { onCycleTileProvider() }
@@ -483,261 +645,27 @@ fun MapPickerWebView(
             border = BorderStroke(0.75.dp, mapBorderColor)
         ) {
             Text(
-                text = if (routeMode) "点击地图添加航点 · ${effectiveTile.label}" else "点击地图选点 · ${effectiveTile.label}",
+                text = if (routeMode) "点击地图添加航点 · ${tileProvider.label}" else "点击地图选点 · ${tileProvider.label}",
                 color = overlayTextColor,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
             )
         }
-    }
-}
 
-private fun buildLeafletHtml(tileProvider: TileProvider, isDark: Boolean): String {
-    val tileUrl = when (tileProvider) {
-        TileProvider.OSM_STANDARD -> "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-        TileProvider.AMAP_STANDARD -> "https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"
-        TileProvider.TENCENT_STANDARD -> "https://rt{s}.map.gtimg.com/tile?z={z}&x={x}&y={y}&type=vector&styleid=1"
-        TileProvider.BAIDU_STANDARD -> "https://maponline{s}.bdimg.com/onlinelabel/?qt=tile&x={x}&y={y}&z={z}&styles=pl&scaler=1&p=1"
-    }
-    val subdomains = when (tileProvider) {
-        TileProvider.AMAP_STANDARD -> "['1','2','3','4']"
-        TileProvider.TENCENT_STANDARD -> "['0','1','2','3']"
-        TileProvider.BAIDU_STANDARD -> "['0','1','2','3']"
-        TileProvider.OSM_STANDARD -> "[]"
-    }
-    val attribution = when (tileProvider) {
-        TileProvider.OSM_STANDARD -> "© OpenStreetMap contributors"
-        TileProvider.AMAP_STANDARD -> "© AutoNavi / 高德地图"
-        TileProvider.TENCENT_STANDARD -> "© 腾讯地图"
-        TileProvider.BAIDU_STANDARD -> "© 百度地图"
-    }
-    val isGcj = tileProvider.usesGcj02
-    val isBaidu = tileProvider.usesBd09
-    val coordMode = when {
-        isBaidu -> 2
-        isGcj -> 1
-        else -> 0
-    }
-    val isTms = tileProvider == TileProvider.TENCENT_STANDARD
-    val bgHex = if (isDark) "#161618" else "#F8F9FB"
-    val offlineTextHex = if (isDark) "#949BA3" else "#666C73"
-    val accentHex = if (isDark) "#2B8EFF" else "#007AFF"
-    val waypointHex = if (isDark) "#FBBF24" else "#D97706"
-    val gridLineColor = if (isDark) "rgba(255,255,255,0.08)" else "rgba(0,122,255,0.10)"
-    val gridLabelColor = if (isDark) "rgba(255,255,255,0.34)" else "rgba(0,122,255,0.42)"
-
-    return """
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' https://appassets.androidplatform.net; img-src 'self' data: blob: https://*.is.autonavi.com https://*.map.gtimg.com https://*.bdimg.com https://*.openstreetmap.org https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline' https://appassets.androidplatform.net; script-src 'self' 'unsafe-inline' https://appassets.androidplatform.net;">
-<link rel="stylesheet" href="https://appassets.androidplatform.net/assets/leaflet/leaflet.min.css"/>
-<script src="https://appassets.androidplatform.net/assets/leaflet/leaflet.min.js"></script>
-<style>
-  :root { color-scheme: light dark; }
-  html, body, #map { height: 100%; width: 100%; margin: 0; padding: 0; background: $bgHex; touch-action: none; }
-  @media (prefers-reduced-motion: reduce) {
-    .leaflet-fade-anim .leaflet-tile, .leaflet-zoom-anim .leaflet-zoom-animated { transition: none !important; }
-  }
-  .offline-msg { color: $offlineTextHex; font-family: sans-serif; font-size: 13px; text-align: center; padding-top: 40%; }
-  .leaflet-control-attribution {
-    background: rgba(17, 19, 21, 0.65) !important;
-    color: rgba(242, 244, 247, 0.88) !important;
-    font-size: 10px !important;
-    padding: 2px 6px !important;
-    border-top-left-radius: 6px;
-  }
-</style>
-</head>
-<body>
-<div id="map"></div>
-<script>
-  if (typeof L === 'undefined') {
-    document.getElementById('map').innerHTML = '<div class="offline-msg">当前处于离线模式，Leaflet 地图未能加载。<br/>请使用下方手动经纬度输入。</div>';
-  } else {
-    var isBaidu = $isBaidu;
-    var mapOptions = { zoomControl: false, attributionControl: true };
-    if (isBaidu) {
-      var baiduProj = L.Util.extend({}, L.Projection.Mercator, {
-        R: 6378206.0,
-        R_MINOR: 6356584.314245179,
-        bounds: L.bounds([-20037726.37, -12474104.17], [20037726.37, 12474104.17])
-      });
-      var baiduCrs = L.Util.extend({}, L.CRS.Earth, {
-        code: 'BD09MC',
-        projection: baiduProj,
-        transformation: new L.Transformation(1, 0, -1, 0),
-        scale: function(zoom) { return Math.pow(2, zoom - 18); },
-        zoom: function(scale) { return 18 + Math.log(scale) / Math.LN2; },
-        infinite: true,
-        wrapLng: undefined
-      });
-      mapOptions.crs = baiduCrs;
-      mapOptions.minZoom = 3;
-      mapOptions.maxZoom = 19;
-    }
-    var initCenter = isBaidu ? [39.915119, 116.403963] : [39.9042, 116.4074];
-    var map = L.map('map', mapOptions).setView(initCenter, 13);
-    if (map.attributionControl) {
-      map.attributionControl.setPrefix(false);
-    }
-
-    // Built-in coordinate grid fallback layer so the map is never blank even offline
-    var CoordGridLayer = L.GridLayer.extend({
-      createTile: function(coords) {
-        var tile = document.createElement('canvas');
-        var size = this.getTileSize();
-        tile.width = size.x;
-        tile.height = size.y;
-        var ctx = tile.getContext('2d');
-        if (ctx) {
-          ctx.strokeStyle = '$gridLineColor';
-          ctx.lineWidth = 1;
-          ctx.strokeRect(0.5, 0.5, size.x - 1, size.y - 1);
-          ctx.beginPath();
-          var step = size.x / 4;
-          for (var i = 1; i < 4; i++) {
-            var pos = Math.floor(i * step) + 0.5;
-            ctx.moveTo(pos, 0); ctx.lineTo(pos, size.y);
-            ctx.moveTo(0, pos); ctx.lineTo(size.x, pos);
-          }
-          ctx.stroke();
-          ctx.fillStyle = '$gridLabelColor';
-          ctx.font = '10px sans-serif';
-          ctx.fillText('Z' + coords.z + ' (' + coords.x + ',' + coords.y + ')', 8, 18);
+        // Bottom-right tile provider attribution badge
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .clip(RoundedCornerShape(topStart = 6.dp))
+                .background(Color(0xA6111315))
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        ) {
+            Text(
+                text = MapProjection.attributionFor(tileProvider),
+                color = Color(0xE0F2F4F7),
+                fontSize = 10.sp,
+                lineHeight = 12.sp
+            )
         }
-        return tile;
-      }
-    });
-    new CoordGridLayer({ zIndex: 1 }).addTo(map);
-
-    var tileLayer;
-    if (isBaidu) {
-      var BaiduTileLayer = L.TileLayer.extend({
-        getTileUrl: function(coords) {
-          var fmt = function(n) { return n < 0 ? ('M' + (-n)) : String(n); };
-          return L.Util.template(this._url, {
-            s: this._getSubdomain(coords),
-            x: fmt(coords.x),
-            y: fmt(-coords.y - 1),
-            z: this._getZoomForUrl()
-          });
-        }
-      });
-      tileLayer = new BaiduTileLayer('$tileUrl', {
-        subdomains: $subdomains,
-        minZoom: 3,
-        maxZoom: 19,
-        zIndex: 2,
-        attribution: '$attribution'
-      }).addTo(map);
-    } else {
-      tileLayer = L.tileLayer('$tileUrl', {
-        subdomains: $subdomains,
-        maxZoom: 19,
-        zIndex: 2,
-        attribution: '$attribution'${if (isTms) ",\n        tms: true" else ""}
-      }).addTo(map);
     }
-
-    var tileErrorCount = 0;
-    var tileStatusTimer = null;
-    var lastReportedError = false;
-    function scheduleTileStatus(isError) {
-      if (tileStatusTimer) clearTimeout(tileStatusTimer);
-      tileStatusTimer = setTimeout(function() {
-        if (lastReportedError !== isError) {
-          lastReportedError = isError;
-          if (window.AeroLocBridge && window.AeroLocBridge.onTileStatus) {
-            window.AeroLocBridge.onTileStatus(isError);
-          }
-        }
-      }, 350);
-    }
-    tileLayer.on('tileerror', function() {
-      tileErrorCount++;
-      if (tileErrorCount >= 2) {
-        scheduleTileStatus(true);
-      }
-    });
-    tileLayer.on('tileload', function() {
-      tileErrorCount = 0;
-      scheduleTileStatus(false);
-    });
-
-    var marker = L.circleMarker(initCenter, {
-      radius: 8, color: '#ffffff', weight: 2.5, fillColor: '$accentHex', fillOpacity: 0.96
-    }).addTo(map);
-    var polyline = L.polyline([], { color: '$accentHex', weight: 3.5, opacity: 0.92 }).addTo(map);
-    var wpLayer = L.layerGroup().addTo(map);
-    var hasCentered = false;
-
-    map.on('click', function(e) {
-      marker.setLatLng(e.latlng);
-      if (window.AeroLocBridge) {
-        if (window.AeroLocBridge.onMapTapCoord) {
-          window.AeroLocBridge.onMapTapCoord(e.latlng.lat, e.latlng.lng, $coordMode);
-        } else {
-          window.AeroLocBridge.onMapTap(e.latlng.lat, e.latlng.lng, $isGcj);
-        }
-      }
-    });
-
-    window.updateMarker = function(lat, lng) {
-      if (!isFinite(lat) || !isFinite(lng)) return;
-      marker.setLatLng([lat, lng]);
-      if (!hasCentered || map.distance(map.getCenter(), [lat, lng]) > 1500) {
-        map.setView([lat, lng], map.getZoom());
-        hasCentered = true;
-      }
-    };
-
-    window.zoomIn = function() {
-      map.zoomIn(1);
-    };
-
-    window.zoomOut = function() {
-      map.zoomOut(1);
-    };
-
-    window.updateRoute = function(waypoints) {
-      wpLayer.clearLayers();
-      if (waypoints && waypoints.length > 0) {
-        polyline.setLatLngs(waypoints);
-        for (var i = 0; i < waypoints.length; i++) {
-          L.circleMarker(waypoints[i], {
-            radius: 5, color: '#ffffff', weight: 1.5, fillColor: '$waypointHex', fillOpacity: 0.92
-          }).addTo(wpLayer);
-        }
-      } else {
-        polyline.setLatLngs([]);
-      }
-    };
-
-    if (window.__pendingMarker) {
-      window.updateMarker(window.__pendingMarker[0], window.__pendingMarker[1]);
-      window.__pendingMarker = null;
-    }
-    if (window.__pendingRoute) {
-      window.updateRoute(window.__pendingRoute);
-      window.__pendingRoute = null;
-    }
-
-    var mapEl = document.getElementById('map');
-    if (typeof ResizeObserver !== 'undefined' && mapEl) {
-      new ResizeObserver(function() {
-        map.invalidateSize(true);
-      }).observe(mapEl);
-    }
-    window.addEventListener('resize', function() {
-      map.invalidateSize(true);
-    });
-    setTimeout(function() { map.invalidateSize(true); }, 120);
-  }
-</script>
-</body>
-</html>
-    """.trimIndent()
 }

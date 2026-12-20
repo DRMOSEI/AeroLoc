@@ -43,7 +43,7 @@
 
 * **实时移动模拟与自由选点**
 
-  * **免费交互式地图**：内置 Leaflet 离线网格兜底、1:1 地图与下拉图源切换（高德 GCJ-02 / 腾讯 GCJ-02 / 百度 BD-09 / OpenStreetMap）、WGS-84 与 GCJ-02 / BD-09 自动纠偏转换；搜索支持高德、腾讯、百度 WebService（在「引擎」页填写自定义 Key 后启用）及免费的 OpenStreetMap Nominatim（未填写任何 Key 时自动回退，客户端自动限速 ≤1 req/s）。
+  * **免费交互式地图**：纯 Jetpack Compose 原生 GPU `Canvas` 瓦片渲染引擎（支持跨页共享缓存、离线网格兜底、1:1 地图与下拉图源切换：高德 GCJ-02 / 腾讯 GCJ-02 / 百度 BD-09 / OpenStreetMap）、WGS-84 与 GCJ-02 / BD-09 自动纠偏转换；搜索支持高德、腾讯、百度 WebService（在「引擎」页填写自定义 Key 后启用）及免费的 OpenStreetMap Nominatim（未填写任何 Key 时自动回退，客户端自动限速 ≤1 req/s）。
 
   * **悬浮摇杆**：支持透明度与尺寸调节、折叠胶囊态，实时调节移动方向、速度与朝向。
 
@@ -133,6 +133,6 @@ keyPassword=your-key-password
 
 * [COUI-Kit](https://github.com/ItosEO/COUI-Kit) — 原生 ColorOS 风格 Compose 组件库
 
-* [Leaflet](https://leafletjs.com/) / OpenStreetMap / 高德地图瓦片 / 腾讯地图瓦片 / 百度地图瓦片 / Nominatim / 高德、腾讯与百度 WebService 搜索
+* OpenStreetMap / 高德地图瓦片 / 腾讯地图瓦片 / 百度地图瓦片 / Nominatim / 高德、腾讯与百度 WebService 搜索
 
 > **免责声明**：本项目仅供学习研究 Android 系统定位架构、LSPosed/libxposed API 102 开发与地理信息应用测试使用，请遵守当地法律法规及服务条款，切勿用于任何违规用途。

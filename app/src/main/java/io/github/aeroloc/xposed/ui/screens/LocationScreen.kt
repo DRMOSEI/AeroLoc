@@ -388,7 +388,7 @@ fun LocationScreen(
             }
         }
 
-        // 2. Interactive Map Card (Search + Tile Dropdown + 1:1 Leaflet Map)
+        // 2. Interactive Map Card (Search + Tile Dropdown + 1:1 Native Tile Map)
         GlassCard(
             modifier = Modifier
                 .fillMaxWidth()
