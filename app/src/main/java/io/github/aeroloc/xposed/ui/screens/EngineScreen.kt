@@ -21,6 +21,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -33,10 +36,14 @@ import com.itos.coui.layout.Group as CouiGroup
 import com.itos.coui.layout.Item as CouiItem
 import com.itos.coui.scroll.couiVerticalScroll
 import com.itos.coui.segmentbutton.SegmentedControl
+import com.itos.coui.switch.Switch as CouiSwitch
+import com.itos.coui.textfield.UnderlinedTextField
 import com.itos.coui.theme.CouiTheme
 import io.github.aeroloc.xposed.BuildConfig
 import io.github.aeroloc.xposed.data.AeroLocRepository
+import io.github.aeroloc.xposed.model.SearchProvider
 import io.github.aeroloc.xposed.ui.components.GlassCard
+import io.github.aeroloc.xposed.ui.components.SelectionDropdown
 import io.github.aeroloc.xposed.ui.components.StatusPill
 import io.github.aeroloc.xposed.ui.theme.AtmosphericTokens
 import io.github.aeroloc.xposed.ui.theme.TabularCompactStyle
@@ -48,8 +55,15 @@ fun EngineScreen(
 ) {
     val isDark = CouiTheme.isDark
     val pageColors = CouiPageDefaults.themeColors()
+    val config by AeroLocRepository.config.collectAsState()
     val status by AeroLocRepository.engineStatus.collectAsState()
     val darkModeOverride by AeroLocRepository.darkModeOverride.collectAsState()
+    val defaultSearchProvider by AeroLocRepository.defaultSearchProvider.collectAsState()
+    val amapApiKey by AeroLocRepository.amapApiKey.collectAsState()
+    val tencentApiKey by AeroLocRepository.tencentApiKey.collectAsState()
+
+    var amapKeyDraft by remember { mutableStateOf(amapApiKey) }
+    var tencentKeyDraft by remember { mutableStateOf(tencentApiKey) }
 
     Column(
         modifier = Modifier
@@ -222,7 +236,171 @@ fun EngineScreen(
             }
         }
 
-        // 3. Appearance Theme Override
+        // 3. System-Level Anti-Correction Switches
+        CouiGroup(
+            title = "系统级反纠偏开关",
+            footer = "仅在系统层按调用方包名过滤，不注入目标应用。",
+            colors = pageColors
+        ) {
+            CouiItem(
+                title = { Text("基站定位反纠偏", color = pageColors.title) },
+                summary = {
+                    Text(
+                        "拦截基站广播",
+                        color = pageColors.summary
+                    )
+                },
+                trailing = {
+                    CouiSwitch(
+                        checked = config.blockCellInfo,
+                        onCheckedChange = { checked ->
+                            AeroLocRepository.updateConfig { it.copy(blockCellInfo = checked) }
+                        }
+                    )
+                }
+            )
+            CouiDivider()
+            CouiItem(
+                title = { Text("Wi-Fi 扫描与连接过滤", color = pageColors.title) },
+                summary = {
+                    Text(
+                        "防止通过周边或当前路由器 BSSID 反推真实位置",
+                        color = pageColors.summary
+                    )
+                },
+                trailing = {
+                    CouiSwitch(
+                        checked = config.blockWifiScan,
+                        onCheckedChange = { checked ->
+                            AeroLocRepository.updateConfig { it.copy(blockWifiScan = checked) }
+                        }
+                    )
+                }
+            )
+            CouiDivider()
+            CouiItem(
+                title = { Text("GNSS / NMEA / 卫星状态过滤", color = pageColors.title) },
+                summary = {
+                    Text(
+                        "防止原始坐标与真实星历泄露",
+                        color = pageColors.summary
+                    )
+                },
+                trailing = {
+                    CouiSwitch(
+                        checked = config.blockNmea,
+                        onCheckedChange = { checked ->
+                            AeroLocRepository.updateConfig { it.copy(blockNmea = checked) }
+                        }
+                    )
+                }
+            )
+            CouiDivider()
+            CouiItem(
+                title = { Text("拟真 GNSS 微扰动", color = pageColors.title) },
+                summary = {
+                    Text(
+                        "叠加 ±1.5m 自然漂移，避免坐标完全静止触发风控",
+                        color = pageColors.summary
+                    )
+                },
+                trailing = {
+                    CouiSwitch(
+                        checked = config.jitterEnabled,
+                        onCheckedChange = { checked ->
+                            AeroLocRepository.updateConfig { it.copy(jitterEnabled = checked) }
+                        }
+                    )
+                }
+            )
+            CouiDivider()
+            CouiItem(
+                title = { Text("融合定位穿透 (GMS / 系统 NLP)", color = pageColors.title) },
+                summary = {
+                    Text(
+                        "同步伪装 GMS 与系统网络定位数据",
+                        color = pageColors.summary
+                    )
+                },
+                trailing = {
+                    CouiSwitch(
+                        checked = config.spoofSystemNlp,
+                        onCheckedChange = { checked ->
+                            AeroLocRepository.updateConfig { it.copy(spoofSystemNlp = checked) }
+                        }
+                    )
+                }
+            )
+        }
+
+        // 4. Search Provider & Custom API Keys
+        CouiGroup(
+            title = "搜索与自定义 Key",
+            footer = "Key 仅保存在本机，用于高德 / 腾讯地点搜索；未填 Key 时回退到默认搜索源。",
+            colors = pageColors
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = "默认搜索源",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = pageColors.summary
+                )
+                Spacer(Modifier.height(6.dp))
+                SelectionDropdown(
+                    modifier = Modifier.fillMaxWidth(),
+                    options = SearchProvider.entries.toList(),
+                    selected = defaultSearchProvider,
+                    optionLabel = { it.label },
+                    onSelect = { AeroLocRepository.setDefaultSearchProvider(it) }
+                )
+            }
+            CouiDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                UnderlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = amapKeyDraft,
+                    onValueChange = { value ->
+                        amapKeyDraft = value
+                        AeroLocRepository.setAmapApiKey(value)
+                    },
+                    title = "高德地图 Key",
+                    placeholder = "高德 WebService Key",
+                    minLines = 1,
+                    maxLines = 1,
+                    contentPadding = PaddingValues(top = 10.dp, bottom = 11.dp)
+                )
+            }
+            CouiDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                UnderlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = tencentKeyDraft,
+                    onValueChange = { value ->
+                        tencentKeyDraft = value
+                        AeroLocRepository.setTencentApiKey(value)
+                    },
+                    title = "腾讯地图 Key",
+                    placeholder = "腾讯位置服务 WebService Key",
+                    minLines = 1,
+                    maxLines = 1,
+                    contentPadding = PaddingValues(top = 10.dp, bottom = 11.dp)
+                )
+            }
+        }
+
+        // 5. Appearance Theme Override
         CouiGroup(
             title = "界面外观",
             colors = pageColors
@@ -249,7 +427,7 @@ fun EngineScreen(
             )
         }
 
-        // 4. Active Scope Only
+        // 6. Active Scope Only
         CouiGroup(
             title = "生效作用域",
             colors = pageColors

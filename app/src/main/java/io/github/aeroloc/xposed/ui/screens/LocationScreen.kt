@@ -1,6 +1,7 @@
 package io.github.aeroloc.xposed.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -10,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,10 +24,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -73,12 +77,15 @@ import io.github.aeroloc.xposed.model.CoordSystem
 import io.github.aeroloc.xposed.model.CoordTransform
 import io.github.aeroloc.xposed.model.CoordValidator
 import io.github.aeroloc.xposed.model.LatLng
+import io.github.aeroloc.xposed.model.RealLocationFetcher
+import io.github.aeroloc.xposed.model.PlaceSearchItem
+import io.github.aeroloc.xposed.model.PlaceSearchResult
+import io.github.aeroloc.xposed.model.PlaceSearcher
 import io.github.aeroloc.xposed.model.TileProvider
 import io.github.aeroloc.xposed.ui.components.GlassCard
 import io.github.aeroloc.xposed.ui.components.MapPickerWebView
-import io.github.aeroloc.xposed.ui.components.NominatimPlaceSearcher
-import io.github.aeroloc.xposed.ui.components.NominatimResult
-import io.github.aeroloc.xposed.ui.components.NominatimSearchResult
+import io.github.aeroloc.xposed.ui.components.MapZoomController
+import io.github.aeroloc.xposed.ui.components.SelectionDropdown
 import io.github.aeroloc.xposed.ui.components.StatusPill
 import io.github.aeroloc.xposed.ui.theme.AtmosphericTokens
 import io.github.aeroloc.xposed.ui.theme.TabularCompactStyle
@@ -86,6 +93,16 @@ import io.github.aeroloc.xposed.ui.theme.TabularDisplayStyle
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+
+private fun hasLocationPermission(context: Context): Boolean {
+    return ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_FINE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_COARSE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+}
 
 private fun formatCardinalCoordinates(lat: Double, lng: Double): String {
     val latHem = if (lat >= 0.0) "N" else "S"
@@ -108,6 +125,9 @@ fun LocationScreen(
     val config by AeroLocRepository.config.collectAsState()
     val coordSystem by AeroLocRepository.coordSystem.collectAsState()
     val tileProvider by AeroLocRepository.tileProvider.collectAsState()
+    val defaultSearchProvider by AeroLocRepository.defaultSearchProvider.collectAsState()
+    val amapApiKey by AeroLocRepository.amapApiKey.collectAsState()
+    val tencentApiKey by AeroLocRepository.tencentApiKey.collectAsState()
     val favorites by AeroLocRepository.favorites.collectAsState()
     val joystickRunning by JoystickOverlayService.isRunning.collectAsState()
     val joystickError by JoystickOverlayService.serviceError.collectAsState()
@@ -151,6 +171,50 @@ fun LocationScreen(
         startJoystickService(!granted)
     }
 
+    val mapZoomController = remember { MapZoomController() }
+    var locatingReal by remember { mutableStateOf(false) }
+
+    val performRealLocate: () -> Unit = {
+        if (!locatingReal) {
+            locatingReal = true
+            scope.launch {
+                val result = RealLocationFetcher.getCurrentLocation(context)
+                locatingReal = false
+                result.onSuccess { fix ->
+                    AeroLocRepository.updateLiveCoordinates(
+                        fix.latitude,
+                        fix.longitude,
+                        altitude = fix.altitude ?: config.altitude,
+                        forceLocalFlush = true
+                    )
+                    onShowMessage(
+                        String.format(
+                            Locale.US,
+                            "已定位到真实位置: %.5f, %.5f",
+                            fix.latitude,
+                            fix.longitude
+                        )
+                    )
+                }.onFailure { err ->
+                    onShowMessage("获取真实位置失败: ${err.message ?: "未知错误"}")
+                }
+            }
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            hasLocationPermission(context)
+        if (granted) {
+            performRealLocate()
+        } else {
+            onShowMessage("未授予定位权限，无法获取真实位置")
+        }
+    }
+
     // Display coordinates converted to user's selected CoordSystem
     val displayPt = remember(config.latitude, config.longitude, coordSystem) {
         if (coordSystem == CoordSystem.GCJ02) {
@@ -181,7 +245,13 @@ fun LocationScreen(
     // Place search state
     var searchQuery by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
-    var searchResults by remember { mutableStateOf<List<NominatimResult>>(emptyList()) }
+    var searchResults by remember { mutableStateOf<List<PlaceSearchItem>>(emptyList()) }
+    val activeSearchSource = PlaceSearcher.resolveSource(
+        tileProvider,
+        defaultSearchProvider,
+        amapApiKey,
+        tencentApiKey
+    )
 
     // Persistent Add Favorite Dialog state
     var showFavDialog by rememberSaveable { mutableStateOf(false) }
@@ -316,7 +386,7 @@ fun LocationScreen(
             }
         }
 
-        // 2. Interactive Map Card (Search + Tile Switcher + 280dp Leaflet Map)
+        // 2. Interactive Map Card (Search + Tile Dropdown + 1:1 Leaflet Map)
         GlassCard(
             modifier = Modifier
                 .fillMaxWidth()
@@ -332,7 +402,7 @@ fun LocationScreen(
                     modifier = Modifier.weight(1f),
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = "搜索地点 (OpenStreetMap Nominatim)",
+                    placeholder = "搜索地点 (${activeSearchSource.label})",
                     minLines = 1,
                     maxLines = 1,
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
@@ -344,20 +414,29 @@ fun LocationScreen(
                     onClick = {
                         scope.launch {
                             searching = true
-                            val result = NominatimPlaceSearcher.search(searchQuery)
+                            val source = PlaceSearcher.resolveSource(
+                                tileProvider,
+                                defaultSearchProvider,
+                                amapApiKey,
+                                tencentApiKey
+                            )
+                            val result = PlaceSearcher.search(
+                                query = searchQuery,
+                                source = source,
+                                amapKey = amapApiKey,
+                                tencentKey = tencentApiKey,
+                                nearLat = config.latitude,
+                                nearLng = config.longitude
+                            )
                             searching = false
                             when (result) {
-                                is NominatimSearchResult.Success -> {
+                                is PlaceSearchResult.Success -> {
                                     searchResults = result.items
                                     if (result.items.isEmpty()) {
                                         onShowMessage("未找到匹配地点")
                                     }
                                 }
-                                is NominatimSearchResult.RateLimited -> {
-                                    searchResults = emptyList()
-                                    onShowMessage("Nominatim 请求过于频繁，请稍后再试")
-                                }
-                                is NominatimSearchResult.Error -> {
+                                is PlaceSearchResult.Error -> {
                                     searchResults = emptyList()
                                     onShowMessage(result.message)
                                 }
@@ -408,18 +487,19 @@ fun LocationScreen(
             }
 
             Spacer(Modifier.height(10.dp))
-            SegmentedControl(
+            Text(
+                text = "地图图源",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+            Spacer(Modifier.height(6.dp))
+            SelectionDropdown(
                 modifier = Modifier.fillMaxWidth(),
-                labels = TileProvider.entries.map {
-                    when (it) {
-                        TileProvider.OSM_STANDARD -> "OSM"
-                        TileProvider.AMAP_STANDARD -> "高德"
-                    }
-                },
-                selectedIndex = TileProvider.entries.indexOf(tileProvider).coerceAtLeast(0),
-                onSelected = { idx ->
-                    TileProvider.entries.getOrNull(idx)?.let { AeroLocRepository.setTileProvider(it) }
-                }
+                options = TileProvider.entries,
+                selected = tileProvider,
+                optionLabel = { it.label },
+                onSelect = { AeroLocRepository.setTileProvider(it) }
             )
 
             Spacer(Modifier.height(10.dp))
@@ -437,10 +517,68 @@ fun LocationScreen(
                     AeroLocRepository.setTileProvider(next)
                     onShowMessage("已切换图源: ${next.label}")
                 },
+                zoomController = mapZoomController,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(280.dp)
+                    .aspectRatio(1f)
             )
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CouiButton(
+                    modifier = Modifier.weight(0.8f),
+                    style = CouiButtonStyle.Secondary,
+                    contentPadding = PaddingValues(0.dp),
+                    onClick = { mapZoomController.zoomOut() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Remove,
+                        contentDescription = "缩小地图",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                CouiButton(
+                    modifier = Modifier.weight(0.8f),
+                    style = CouiButtonStyle.Secondary,
+                    contentPadding = PaddingValues(0.dp),
+                    onClick = { mapZoomController.zoomIn() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = "放大地图",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                CouiButton(
+                    modifier = Modifier.weight(1.8f),
+                    style = CouiButtonStyle.Primary,
+                    enabled = !locatingReal,
+                    onClick = {
+                        if (hasLocationPermission(context)) {
+                            performRealLocate()
+                        } else {
+                            locationPermissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.MyLocation,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (locatingReal) "定位中…" else "真实位置", maxLines = 1)
+                }
+            }
         }
 
         // 3. Manual Coordinate Input + WGS-84 / GCJ-02 Toggle (2+1 layout)
