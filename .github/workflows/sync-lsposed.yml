@@ -1,0 +1,729 @@
+# 将本仓库已发布的 Release 同步到 LSPosed 模块仓库。
+# 目标标签为 <versionCode>-<versionName>（例如 10300-1.0.3），标题为 <versionName>（例如 1.0.3）。
+#
+# 必需的仓库 Secret：LSPOSED_SYNC_TOKEN
+# - fine-grained PAT：仅授权 Xposed-Modules-Repo/io.github.tomorisuki2333.fakelocation，Contents 为 Read and write
+# - 或 classic PAT：public_repo（私有模块仓库则使用 repo）
+name: 同步 Release 到 LSPosed
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要同步的源 Release 标签。留空或填 latest 则使用最新的正式 Release。
+        required: false
+        type: string
+        default: latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lsposed-sync-${{ github.event.release.tag_name || github.event.inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: ${{ github.repository }}
+  TARGET_REPO: Xposed-Modules-Repo/io.github.tomorisuki2333.fakelocation
+  GH_PROMPT_DISABLED: "1"
+  GH_NO_UPDATE_NOTIFIER: "1"
+  GH_PAGER: cat
+
+jobs:
+  sync:
+    name: 同步 APK 到 LSPosed
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检查 LSPOSED_SYNC_TOKEN
+        env:
+          LSPOSED_SYNC_TOKEN: ${{ secrets.LSPOSED_SYNC_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${LSPOSED_SYNC_TOKEN//[[:space:]]/}" ]; then
+            echo "::error title=Missing LSPOSED_SYNC_TOKEN::缺少仓库 Secret LSPOSED_SYNC_TOKEN，无法把 Release 同步到 ${TARGET_REPO}。请打开 https://github.com/${SOURCE_REPO}/settings/secrets/actions 新建同名 Secret。令牌需对该模块仓库具备 Contents 读写权限（fine-grained PAT：https://github.com/settings/personal-access-tokens/new），或使用勾选 public_repo 的 classic PAT。"
+            exit 1
+          fi
+
+      - name: 下载源 Release 的 APK
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist notes/gradle/app
+
+          if ! command -v gh >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+            echo "::error::运行器缺少 gh 或 jq。"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG=$(printf '%s' "${INPUT_TAG:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            TAG_KEY=$(printf '%s' "$TAG" | tr '[:upper:]' '[:lower:]')
+            if [ -z "$TAG" ] || [ "$TAG_KEY" = "latest" ]; then
+              TAG=$(gh release list --repo "$SOURCE_REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+              if [ -z "$TAG" ]; then
+                echo "::error::${SOURCE_REPO} 中没有已发布的正式 Release。"
+                exit 1
+              fi
+              echo "未指定标签，使用最新正式 Release：${TAG}"
+            fi
+          else
+            TAG="${RELEASE_TAG:-}"
+          fi
+
+          TAG="${TAG#refs/tags/}"
+          if [ -z "$TAG" ] || [[ "$TAG" == -* ]] || [[ "$TAG" =~ [[:space:]] ]]; then
+            echo "::error::无法确定有效的源 Release 标签。"
+            exit 1
+          fi
+
+          echo "源 Release：${SOURCE_REPO}@${TAG}"
+          if ! gh release view "$TAG" --repo "$SOURCE_REPO" --json tagName,name,body,isDraft,isPrerelease,assets > notes/release.json; then
+            echo "::error::在 ${SOURCE_REPO} 中找不到 Release ${TAG}。"
+            exit 1
+          fi
+
+          if [ "$(jq -r '.isDraft' notes/release.json)" = "true" ]; then
+            echo "::error::Release ${TAG} 仍是草稿。请先发布，再同步到 LSPosed。"
+            exit 1
+          fi
+
+          mapfile -t names < <(jq -r '.assets[]? | select((.name // "") | test("\\.[Aa][Pp][Kk]$")) | .name' notes/release.json)
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "::error::Release ${TAG} 没有 .apk 资源，无法同步。"
+            exit 1
+          fi
+
+          download_asset() {
+            local name="$1"
+            local dest="dist/${name}"
+            local id
+            case "$name" in
+              */*|*'..'*)
+                echo "::error::拒绝异常的资源文件名：${name}"
+                exit 1
+                ;;
+            esac
+            case "$name" in
+              *'*'*|*'?'*|*'['*|*'#'*)
+                id=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' notes/release.json)
+                if [ -z "$id" ] || [ "$id" = "null" ]; then
+                  echo "::error::找不到资源 ${name} 的编号。"
+                  exit 1
+                fi
+                gh api "repos/${SOURCE_REPO}/releases/assets/${id}" -H "Accept: application/octet-stream" >"$dest"
+                ;;
+              *)
+                gh release download "$TAG" --repo "$SOURCE_REPO" --dir dist --clobber --pattern "$name"
+                ;;
+            esac
+            if [ ! -s "$dest" ]; then
+              echo "::error::资源 ${name} 下载后为空文件。"
+              exit 1
+            fi
+            echo "已下载 ${name}"
+          }
+
+          fetch_gradle() {
+            local repo_path="$1"
+            local dest="$2"
+            local quiet="$3"
+            local tmp="${dest}.tmp"
+            rm -f "$tmp"
+            if gh api "repos/${SOURCE_REPO}/contents/${repo_path}" -X GET -f "ref=${TAG}" -H "Accept: application/vnd.github.raw" >"$tmp" 2>"${tmp}.err"; then
+              mv "$tmp" "$dest"
+              rm -f "${tmp}.err"
+              echo "已读取 ${TAG} 上的 ${repo_path}"
+            else
+              rm -f "$tmp" "${tmp}.err"
+              if [ "$quiet" != "quiet" ]; then
+                echo "标签 ${TAG} 上没有 ${repo_path}，将改用 APK 元数据或标签回退。"
+              fi
+            fi
+          }
+
+          for name in "${names[@]}"; do
+            download_asset "$name"
+          done
+          fetch_gradle app/build.gradle.kts notes/gradle/app/build.gradle.kts loud
+          fetch_gradle app/build.gradle notes/gradle/app/build.gradle quiet
+
+          python3 - <<'PY'
+          import json
+          import pathlib
+          release = json.loads(pathlib.Path("notes/release.json").read_text(encoding="utf-8"))
+          pathlib.Path("notes/body.md").write_text(release.get("body") or "", encoding="utf-8")
+          PY
+
+          {
+            echo "tag<<EOF"
+            printf '%s\n' "${TAG}"
+            echo "EOF"
+            echo "is_prerelease<<EOF"
+            jq -r '.isPrerelease' notes/release.json
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 解析 versionCode 与 versionName
+        id: version
+        env:
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v apkanalyzer >/dev/null 2>&1 \
+            && ! command -v aapt2 >/dev/null 2>&1 \
+            && ! command -v aapt >/dev/null 2>&1; then
+            echo "安装 aapt，用于读取 APK 的 versionCode 与 versionName..."
+            export DEBIAN_FRONTEND=noninteractive
+            if ! sudo apt-get update -qq || ! sudo apt-get install -y -qq aapt; then
+              echo "::warning::未能安装 aapt，将改用 Gradle 或 Release 标签。"
+            fi
+          fi
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          def workflow_command(kind, message):
+              escaped = (
+                  str(message)
+                  .replace("%", "%25")
+                  .replace("\r", "%0D")
+                  .replace("\n", "%0A")
+              )
+              print(f"::{kind}::{escaped}", flush=True)
+
+          def fail(message):
+              workflow_command("error", message)
+              raise SystemExit(1)
+
+          def warn(message):
+              workflow_command("warning", message)
+
+          def set_output(name, value):
+              value = "" if value is None else str(value)
+              if "\n" in value or "\r" in value or "__GH_EOF__" in value:
+                  fail(f"{name} 含有无法写入的字符。")
+              path = os.environ.get("GITHUB_OUTPUT")
+              line = f"{name}<<__GH_EOF__\n{value}\n__GH_EOF__\n"
+              if path:
+                  with open(path, "a", encoding="utf-8") as handle:
+                      handle.write(line)
+              else:
+                  print(f"{name}={value}")
+
+          def extract_block(text, name):
+              match = re.search(rf"\b{name}\s*\{{", text)
+              if not match:
+                  return text
+              depth = 1
+              index = match.end()
+              start = index
+              while index < len(text) and depth:
+                  char = text[index]
+                  if char == "{":
+                      depth += 1
+                  elif char == "}":
+                      depth -= 1
+                  index += 1
+              if depth != 0:
+                  return text
+              return text[start : index - 1]
+
+          def parse_gradle_text(text):
+              text = text.lstrip("\ufeff")
+              if text.lstrip().startswith("{") and '"message"' in text[:240]:
+                  return None
+              block = extract_block(text, "defaultConfig")
+              code_match = re.search(r"\bversionCode\s*=\s*([0-9][0-9_]*)", block)
+              name_match = re.search(r"""\bversionName\s*=\s*(["'])([^"']+)\1""", block)
+              if not code_match or not name_match:
+                  return None
+              version_code = code_match.group(1).replace("_", "")
+              version_name = name_match.group(2).strip()
+              if not version_code.isdigit() or not version_name or "$" in version_name:
+                  return None
+              if "\n" in version_name or "\r" in version_name:
+                  return None
+              return version_code, version_name
+
+          def parse_gradle():
+              candidates = (
+                  pathlib.Path("notes/gradle/app/build.gradle.kts"),
+                  pathlib.Path("notes/gradle/app/build.gradle"),
+              )
+              for path in candidates:
+                  if not path.is_file():
+                      continue
+                  parsed = parse_gradle_text(path.read_text(encoding="utf-8", errors="replace"))
+                  if parsed:
+                      rel = "app/build.gradle.kts" if path.name.endswith(".kts") else "app/build.gradle"
+                      print(f"Gradle {rel}: versionCode={parsed[0]} versionName={parsed[1]}")
+                      return parsed[0], parsed[1], rel
+              print("未能从 Gradle 配置读取 versionCode 与 versionName。")
+              return None
+
+          def from_badging(text):
+              for line in text.splitlines():
+                  if "versionCode=" not in line or "versionName=" not in line:
+                      continue
+                  code_match = re.search(r"versionCode='(\d+)'", line)
+                  name_match = re.search(r"versionName='([^']*)'", line)
+                  if code_match and name_match and name_match.group(1).strip():
+                      return code_match.group(1), name_match.group(1).strip()
+              return None
+
+          def run_tool(args):
+              try:
+                  return subprocess.run(
+                      args,
+                      check=False,
+                      capture_output=True,
+                      text=True,
+                      timeout=60,
+                  )
+              except (OSError, subprocess.TimeoutExpired) as exc:
+                  print(f"命令失败：{' '.join(args)} ({exc})")
+                  return None
+
+          def read_apk(path):
+              if shutil.which("apkanalyzer"):
+                  code = run_tool(["apkanalyzer", "manifest", "version-code", str(path)])
+                  name = run_tool(["apkanalyzer", "manifest", "version-name", str(path)])
+                  if code and name and code.returncode == 0 and name.returncode == 0:
+                      version_code = code.stdout.strip()
+                      version_name = name.stdout.strip()
+                      if version_code.isdigit() and version_name:
+                          return version_code, version_name, "apkanalyzer"
+                  print(f"apkanalyzer 未能解析 {path.name}，改用 aapt2/aapt。")
+              for tool in ("aapt2", "aapt"):
+                  if not shutil.which(tool):
+                      continue
+                  proc = run_tool([tool, "dump", "badging", str(path)])
+                  parsed = from_badging(proc.stdout if proc else "")
+                  if parsed:
+                      return parsed[0], parsed[1], tool
+                  print(f"{tool} 未能解析 {path.name}。")
+              return None
+
+          def apk_rank(path):
+              name = path.name.lower()
+              return (
+                  1 if "debug" in name else 0,
+                  0 if "release" in name else 1,
+                  name,
+              )
+
+          def parse_apks():
+              dist = pathlib.Path("dist")
+              apks = [
+                  path
+                  for path in dist.iterdir()
+                  if path.is_file() and path.suffix.lower() == ".apk" and path.stat().st_size > 0
+              ] if dist.is_dir() else []
+              if not apks:
+                  fail("dist 目录中没有可解析的 .apk。")
+              parsed = []
+              for path in sorted(apks, key=apk_rank):
+                  found = read_apk(path)
+                  if found:
+                      print(
+                          f"APK {path.name}: versionCode={found[0]} versionName={found[1]}（{found[2]}）"
+                      )
+                      parsed.append((path, found))
+                  else:
+                      print(f"未能从 {path.name} 读取版本号。")
+              if not parsed:
+                  return None
+              best_path, best = parsed[0]
+              best_pair = best[:2]
+              for path, found in parsed[1:]:
+                  if found[:2] == best_pair:
+                      continue
+                  both_release = "debug" not in path.name.lower() and "debug" not in best_path.name.lower()
+                  if both_release:
+                      detail = ", ".join(
+                          f"{item.name}={meta[0]}/{meta[1]}" for item, meta in parsed
+                      )
+                      fail(f"多个正式 APK 的版本不一致：{detail}")
+                  warn(
+                      f"忽略 {path.name} 的版本 {found[0]}/{found[1]}，采用 {best_path.name} 的 {best_pair[0]}/{best_pair[1]}。"
+                  )
+              if "debug" in best_path.name.lower():
+                  warn(f"只从 debug APK {best_path.name} 读到了版本号。")
+              return best
+
+          def fallback_from_tag(source_tag):
+              stripped = re.sub(r"^[vV]", "", source_tag.strip(), count=1)
+              match = re.fullmatch(r"(\d+)-(.+)", stripped)
+              if match:
+                  version_code, version_name = match.group(1), match.group(2)
+                  lsposed_tag = f"{version_code}-{version_name}"
+                  title = version_name
+              else:
+                  version_code, version_name = "", stripped
+                  lsposed_tag = stripped
+                  title = stripped
+              warn(
+                  "未能从 APK 或 app/build.gradle.kts 读取 versionCode 与 versionName，"
+                  f"已回退为去掉前缀 v 的源标签 {lsposed_tag}。"
+                  "LSPosed 模块仓库通常要求标签形如 10300-1.0.3。"
+              )
+              return version_code, version_name, lsposed_tag, title, "release-tag"
+
+          def usable_tag(tag):
+              if not tag or tag in {".", ".."} or tag.startswith(".") or tag.endswith("."):
+                  return False
+              if ".." in tag or tag.endswith(".lock") or "/" in tag or "\\" in tag:
+                  return False
+              return re.fullmatch(r"[A-Za-z0-9._+-]+", tag) is not None
+
+          source_tag = os.environ.get("SOURCE_TAG", "").strip()
+          if not source_tag:
+              fail("内部错误：缺少源 Release 标签。")
+
+          apk = parse_apks()
+          gradle = parse_gradle()
+          if apk and gradle and apk[:2] != gradle[:2]:
+              warn(
+                  f"APK 版本为 {apk[0]}/{apk[1]}，Gradle 版本为 {gradle[0]}/{gradle[1]}。"
+                  f"已采用 APK（{apk[2]}），与安装包元数据保持一致。"
+              )
+              version_code, version_name, source = apk[0], apk[1], apk[2]
+          elif apk and gradle:
+              version_code, version_name = apk[0], apk[1]
+              source = f"{apk[2]}+{gradle[2]}"
+          elif apk:
+              version_code, version_name, source = apk
+          elif gradle:
+              version_code, version_name, source = gradle
+          else:
+              version_code, version_name, lsposed_tag, title, source = fallback_from_tag(source_tag)
+              if not usable_tag(lsposed_tag) or not title:
+                  fail(f"无法从源标签 {source_tag} 得到有效的 LSPosed 标签。")
+              print(f"LSPosed 标签 {lsposed_tag}，标题 {title}（{source}）")
+              set_output("version_code", version_code)
+              set_output("version_name", version_name)
+              set_output("lsposed_tag", lsposed_tag)
+              set_output("lsposed_title", title)
+              set_output("version_source", source)
+              sys.exit(0)
+
+          lsposed_tag = f"{version_code}-{version_name}"
+          title = version_name
+          if not usable_tag(lsposed_tag):
+              warn(f"版本号组成的标签 {lsposed_tag} 无效，改用源 Release 标签。")
+              version_code, version_name, lsposed_tag, title, source = fallback_from_tag(source_tag)
+              if not usable_tag(lsposed_tag) or not title:
+                  fail(f"无法得到有效的 LSPosed 标签（源标签 {source_tag}）。")
+          print(f"LSPosed 标签 {lsposed_tag}，标题 {title}（{source}）")
+          set_output("version_code", version_code)
+          set_output("version_name", version_name)
+          set_output("lsposed_tag", lsposed_tag)
+          set_output("lsposed_title", title)
+          set_output("version_source", source)
+          PY
+
+      - name: 发布到 LSPosed 模块仓库
+        env:
+          GH_TOKEN: ${{ secrets.LSPOSED_SYNC_TOKEN }}
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.source.outputs.is_prerelease }}
+          LSPOSED_TAG: ${{ steps.version.outputs.lsposed_tag }}
+          LSPOSED_TITLE: ${{ steps.version.outputs.lsposed_title }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_SOURCE: ${{ steps.version.outputs.version_source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import shlex
+          import subprocess
+          import sys
+
+          def workflow_command(kind, message):
+              escaped = (
+                  str(message)
+                  .replace("%", "%25")
+                  .replace("\r", "%0D")
+                  .replace("\n", "%0A")
+              )
+              print(f"::{kind}::{escaped}", flush=True)
+
+          def fail(message):
+              workflow_command("error", message)
+              raise SystemExit(1)
+
+          def warn(message):
+              workflow_command("warning", message)
+
+          def run(args, check=True):
+              print("+ " + " ".join(shlex.quote(arg) for arg in args), flush=True)
+              proc = subprocess.run(args, check=False, capture_output=True, text=True)
+              if check and proc.returncode != 0:
+                  sys.stdout.write(proc.stdout)
+                  sys.stderr.write(proc.stderr)
+                  raise SystemExit(proc.returncode)
+              return proc
+
+          def combined(proc):
+              return f"{proc.stdout}\n{proc.stderr}"
+
+          def explain_and_fail(proc, action):
+              text = combined(proc)
+              sys.stdout.write(proc.stdout)
+              sys.stderr.write(proc.stderr)
+              lowered = text.lower()
+              if any(token in lowered for token in ("bad credentials", "http 401", "401 unauthorized", "requires authentication")):
+                  fail(f"LSPOSED_SYNC_TOKEN 无效或已过期，{action}失败。")
+              if any(
+                  token in lowered
+                  for token in (
+                      "http 403",
+                      "403 forbidden",
+                      "resource not accessible",
+                      "must have push access",
+                      "not permitted",
+                  )
+              ):
+                  fail(
+                      f"LSPOSED_SYNC_TOKEN 没有写入 {target} 的权限，{action}失败。"
+                      "请为该令牌打开 Contents 读写权限。"
+                  )
+              fail(f"{action}失败，请查看上方 gh 输出。")
+
+          def norm_body(text):
+              return (text or "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+
+          def file_sha256(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def asset_matches(asset, path):
+              if asset.get("state") not in (None, "uploaded"):
+                  return False
+              remote = str(asset.get("digest") or "")
+              if remote.lower().startswith("sha256:"):
+                  return remote.split(":", 1)[1].lower() == file_sha256(path)
+              try:
+                  remote_size = int(asset.get("size"))
+              except (TypeError, ValueError):
+                  return False
+              return remote_size == path.stat().st_size
+
+          def summarize(result):
+              names = ", ".join(path.name for path in apks)
+              lines = [
+                  "### LSPosed 同步",
+                  f"- 源 Release：`{source_repo}` `{source_tag}`",
+                  f"- 目标：`{target}` 标签 `{tag}`，标题 `{title}`",
+                  f"- versionCode / versionName：`{os.environ.get('VERSION_CODE', '')}` / `{os.environ.get('VERSION_NAME', '')}`",
+                  f"- 版本来源：`{os.environ.get('VERSION_SOURCE', '')}`",
+                  f"- APK：{names}",
+                  f"- 结果：{result}",
+                  f"- 地址：https://github.com/{target}/releases/tag/{tag}",
+              ]
+              print("\n".join(lines), flush=True)
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as handle:
+                      handle.write("\n".join(lines) + "\n")
+
+          target = os.environ.get("TARGET_REPO", "").strip()
+          source_repo = os.environ.get("SOURCE_REPO", "").strip()
+          source_tag = os.environ.get("SOURCE_TAG", "").strip()
+          tag = os.environ.get("LSPOSED_TAG", "").strip()
+          title = os.environ.get("LSPOSED_TITLE", "").strip()
+          want_pre = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
+          notes_path = pathlib.Path("notes/body.md")
+
+          if not target or not tag or not title:
+              fail("内部错误：缺少目标仓库、LSPosed 标签或标题。")
+          if not notes_path.is_file():
+              fail("缺少发行说明文件 notes/body.md。")
+          if not re.fullmatch(r"[A-Za-z0-9._+-]+", tag) or ".." in tag or tag.startswith(".") or tag.endswith("."):
+              fail(f"LSPosed 标签无效：{tag}")
+
+          dist = pathlib.Path("dist")
+          apks = sorted(
+              (
+                  path
+                  for path in dist.iterdir()
+                  if path.is_file() and path.suffix.lower() == ".apk" and path.stat().st_size > 0
+              ),
+              key=lambda path: path.name.lower(),
+          ) if dist.is_dir() else []
+          if not apks:
+              fail("没有可上传的 .apk。")
+
+          probe = run(["gh", "api", f"repos/{target}"], check=False)
+          if probe.returncode != 0:
+              text = combined(probe).lower()
+              sys.stdout.write(probe.stdout)
+              sys.stderr.write(probe.stderr)
+              if any(token in text for token in ("401", "403", "bad credentials", "404", "not found")):
+                  fail(
+                      f"LSPOSED_SYNC_TOKEN 无法访问 {target}。"
+                      "请使用对该仓库具有 Contents 读写权限的 fine-grained PAT，或具有 public_repo 范围的 classic PAT。"
+                      "接口返回 404 时，通常是令牌没有被授权访问该仓库。"
+                  )
+              fail(f"无法确认 {target} 是否可访问。")
+
+          def view_release():
+              return run(
+                  [
+                      "gh",
+                      "release",
+                      "view",
+                      tag,
+                      "--repo",
+                      target,
+                      "--json",
+                      "tagName,name,body,isDraft,isPrerelease,isImmutable,assets,url",
+                  ],
+                  check=False,
+              )
+
+          def create_release():
+              command = [
+                  "gh",
+                  "release",
+                  "create",
+                  tag,
+                  *[str(path) for path in apks],
+                  "--repo",
+                  target,
+                  "--title",
+                  title,
+                  "--notes-file",
+                  str(notes_path),
+              ]
+              if want_pre:
+                  command.append("--prerelease")
+              proc = run(command, check=False)
+              if proc.returncode == 0:
+                  sys.stdout.write(proc.stdout)
+                  return "created"
+              if "already exists" in combined(proc).lower():
+                  warn(f"目标标签 {tag} 在创建时已存在，改为更新该 Release。")
+                  return "exists"
+              explain_and_fail(proc, "创建 LSPosed Release")
+
+          def update_release(data):
+              local_body = notes_path.read_text(encoding="utf-8")
+              by_name = {}
+              for asset in data.get("assets") or []:
+                  name = asset.get("name")
+                  if name:
+                      by_name[name] = asset
+              to_upload = [path for path in apks if not asset_matches(by_name.get(path.name) or {}, path)]
+              needs_edit = (
+                  (data.get("name") or "") != title
+                  or norm_body(data.get("body") or "") != norm_body(local_body)
+                  or bool(data.get("isPrerelease")) != want_pre
+                  or bool(data.get("isDraft"))
+              )
+              immutable = bool(data.get("isImmutable"))
+              if immutable and to_upload:
+                  missing = ", ".join(path.name for path in to_upload)
+                  fail(
+                      f"目标 Release {tag} 已设为不可变，且这些 APK 缺失或内容不同：{missing}。"
+                      "请提高 versionCode 后发布新版本。"
+                  )
+              if not needs_edit and not to_upload:
+                  return "skipped"
+              if needs_edit:
+                  command = [
+                      "gh",
+                      "release",
+                      "edit",
+                      tag,
+                      "--repo",
+                      target,
+                      "--title",
+                      title,
+                      "--notes-file",
+                      str(notes_path),
+                      f"--prerelease={'true' if want_pre else 'false'}",
+                  ]
+                  if data.get("isDraft"):
+                      command.append("--draft=false")
+                  proc = run(command, check=False)
+                  if proc.returncode != 0:
+                      if immutable:
+                          warn(f"目标 Release {tag} 不可变，标题或说明未能更新。")
+                      else:
+                          explain_and_fail(proc, "更新 LSPosed Release")
+              if to_upload:
+                  proc = run(
+                      [
+                          "gh",
+                          "release",
+                          "upload",
+                          tag,
+                          *[str(path) for path in to_upload],
+                          "--repo",
+                          target,
+                          "--clobber",
+                      ],
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      explain_and_fail(proc, "上传 APK")
+              return "updated"
+
+          def load_release(proc):
+              try:
+                  return json.loads(proc.stdout)
+              except json.JSONDecodeError:
+                  sys.stdout.write(proc.stdout)
+                  fail("gh release view 没有返回可解析的 JSON。")
+
+          viewed = view_release()
+          if viewed.returncode == 0:
+              outcome = update_release(load_release(viewed))
+              if outcome == "skipped":
+                  summarize("目标 Release 已存在，APK 与说明一致，已跳过。")
+              else:
+                  summarize("已更新已有的 LSPosed Release。")
+              sys.exit(0)
+
+          view_text = combined(viewed).lower()
+          if "release not found" not in view_text:
+              explain_and_fail(viewed, "查询 LSPosed Release")
+
+          created = create_release()
+          if created == "exists":
+              again = view_release()
+              if again.returncode != 0:
+                  explain_and_fail(again, "查询刚创建冲突的 LSPosed Release")
+              outcome = update_release(load_release(again))
+              if outcome == "skipped":
+                  summarize("目标 Release 已存在，APK 与说明一致，已跳过。")
+              else:
+                  summarize("已更新已有的 LSPosed Release。")
+          else:
+              summarize("已在 LSPosed 模块仓库创建 Release。")
+          PY
