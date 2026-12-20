@@ -15,7 +15,7 @@
 
 **AeroLoc** 是一款专为现代 **libxposed API 102** 打造的 Android 框架层虚拟定位模块。与传统直接向目标 App 注入代码的方案不同，AeroLoc 仅在 `system_server` 与 `com.android.phone` 中完成定位拦截与反纠偏，**不向任何第三方目标应用注入代码**，在不宽容SEliunx的同时，支持按应用分流、独立坐标覆盖、悬浮摇杆、轨迹模拟并支持热重载。最重要的是承诺免费，无任何付费选项😋😋
 我们可能会删库跑路，但是绝对不会变质😋
-高德 / 腾讯 / 百度地点搜索支持在「引擎」页填写自己的 WebService Key，OSM 底图继续使用 OpenStreetMap Nominatim 搜索。
+
 ## 核心特性
 
 * **零注入第三方应用（Framework-Only）**
@@ -23,6 +23,8 @@
   * 仅挂载于 `system`（系统框架 `system_server`）与 `com.android.phone`（电话服务），不在 LSPosed 中勾选目标 App，规避应用内 Xposed 检测。
 
   * 基于 `CallerIdentity` 与 `Binder.getCallingUid()` 在系统服务侧实现精细的 **Per-App 分应用伪装** 与 **单应用独立坐标覆盖**。
+ 
+  * 支持自定义地图提供商Key（百度，高德，腾讯）
 
 * **全链路系统级定位拦截**
 
