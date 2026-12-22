@@ -83,6 +83,7 @@ data class MockConfig(
     val blockWifiScan: Boolean = true,
     val blockNmea: Boolean = true,
     val spoofSystemNlp: Boolean = true,
+    val nlpBypassUntilMs: Long = 0L,
     val appOverrides: Map<String, AppOverride> = emptyMap()
 )
 

@@ -39,6 +39,9 @@ object ConfigPacketCodec {
         obj.put("blockWifiScan", safe.blockWifiScan)
         obj.put("blockNmea", safe.blockNmea)
         obj.put("spoofSystemNlp", safe.spoofSystemNlp)
+        if (safe.nlpBypassUntilMs > 0L) {
+            obj.put("nlpBypassUntilMs", safe.nlpBypassUntilMs)
+        }
 
         val pkgs = JSONArray()
         safe.targetPackages.forEach { pkgs.put(it) }
@@ -131,6 +134,7 @@ object ConfigPacketCodec {
                 blockWifiScan = obj.optBoolean("blockWifiScan", true),
                 blockNmea = obj.optBoolean("blockNmea", true),
                 spoofSystemNlp = obj.optBoolean("spoofSystemNlp", true),
+                nlpBypassUntilMs = obj.optLong("nlpBypassUntilMs", 0L).coerceAtLeast(0L),
                 appOverrides = overrides
             )
         }.getOrNull()

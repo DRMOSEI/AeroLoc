@@ -78,6 +78,7 @@ object CoordValidator {
             bearing = sanitizeBearing(cfg.bearing),
             revision = cfg.revision.coerceAtLeast(0L),
             updatedAt = cfg.updatedAt.coerceAtLeast(0L),
+            nlpBypassUntilMs = cfg.nlpBypassUntilMs.coerceAtLeast(0L),
             appOverrides = cfg.appOverrides.mapValues { (_, ov) -> sanitizeOverride(ov) }
         )
     }

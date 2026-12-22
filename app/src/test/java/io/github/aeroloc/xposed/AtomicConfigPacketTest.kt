@@ -228,4 +228,48 @@ class AtomicConfigPacketTest {
         assertFalse(newState.snapshot.isTarget("com.google.android.gms"))
         assertEquals(39.9, newState.snapshot.resolveCoord("com.foo.bar").latitude, 1e-9)
     }
+
+    @Test
+    fun hookConfigSnapshot_neverTargetsSelfAndAutoExpiresTemporaryNlpBypass() {
+        val bypassDeadline = 200_000L
+        val cfg = MockConfig(
+            revision = 12L,
+            updatedAt = 185_000L,
+            enabled = true,
+            latitude = 39.9042,
+            longitude = 116.4074,
+            targetPackages = setOf("com.example.maps", HookConfigSnapshot.SELF_PACKAGE),
+            spoofSystemNlp = false,
+            nlpBypassUntilMs = bypassDeadline
+        )
+        val encoded = ConfigPacketCodec.encodeConfigSnapshot(cfg)
+        val state = HookConfigState()
+        assertTrue(state.applyConfigSnapshotJson(encoded))
+        val snap = state.snapshot
+
+        // AeroLoc itself must NEVER be targeted even if present in targetPackages
+        assertFalse(snap.isTargetAt(HookConfigSnapshot.SELF_PACKAGE, nowMs = 190_000L))
+        assertFalse(snap.isTargetAt(HookConfigSnapshot.SELF_PACKAGE, nowMs = 250_000L))
+
+        // Explicit target app stays spoofed throughout the real-location NLP bypass window
+        assertTrue(snap.isTargetAt("com.example.maps", nowMs = 190_000L))
+        assertTrue(snap.isTargetAt("com.example.maps", nowMs = 250_000L))
+
+        // Before deadline: system NLP is temporarily bypassed so real location lookup works
+        assertFalse(snap.isSystemNlpSpoofingActive(nowMs = 190_000L))
+        assertFalse(snap.isTargetAt("com.google.android.gms", nowMs = 190_000L))
+        assertFalse(snap.isTargetAt("com.oplus.location", nowMs = 190_000L))
+
+        // After deadline: even if UI process died before restoring, system NLP spoofing auto-resumes
+        assertTrue(snap.isSystemNlpSpoofingActive(nowMs = 200_000L))
+        assertTrue(snap.isTargetAt("com.google.android.gms", nowMs = 200_000L))
+        assertTrue(snap.isTargetAt("com.oplus.location", nowMs = 250_000L))
+
+        // Hot-reload neutral map preserves nlpBypassUntilMs
+        val neutral = HashMap<String, Any?>()
+        state.writeToNeutralMap(neutral)
+        val restored = HookConfigState()
+        restored.restoreFromNeutralMap(neutral)
+        assertEquals(bypassDeadline, restored.snapshot.nlpBypassUntilMs)
+    }
 }

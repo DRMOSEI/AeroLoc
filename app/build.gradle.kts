@@ -40,8 +40,8 @@ android {
         applicationId = "io.github.tomorisuki2333.fakelocation"
         minSdk = 31
         targetSdk = 37
-        versionCode = 10501
-        versionName = "1.0.5"
+        versionCode = 10502
+        versionName = "1.0.5.1"
     }
 
     signingConfigs {

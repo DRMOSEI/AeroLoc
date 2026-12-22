@@ -1,6 +1,7 @@
 package io.github.aeroloc.xposed.hook
 
 import android.content.SharedPreferences
+import io.github.aeroloc.xposed.BuildConfig
 import io.github.aeroloc.xposed.data.ConfigKeys
 import io.github.aeroloc.xposed.data.ConfigPacketCodec
 import io.github.aeroloc.xposed.model.CoordValidator
@@ -27,9 +28,12 @@ data class HookConfigSnapshot(
     val blockWifiScan: Boolean = true,
     val blockNmea: Boolean = true,
     val spoofSystemNlp: Boolean = true,
+    val nlpBypassUntilMs: Long = 0L,
     val appOverrides: Map<String, OverrideCoord> = emptyMap()
 ) {
     companion object {
+        const val SELF_PACKAGE: String = BuildConfig.APPLICATION_ID
+
         val SYSTEM_NLP_PACKAGES: Set<String> = setOf(
             "com.google.android.gms",
             "com.oplus.location",
@@ -44,10 +48,19 @@ data class HookConfigSnapshot(
         )
     }
 
-    fun isTarget(packageName: String?): Boolean {
-        if (!enabled || packageName.isNullOrEmpty()) return false
+    fun isSystemNlpSpoofingActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (spoofSystemNlp) return true
+        return nlpBypassUntilMs > 0L && nowMs >= nlpBypassUntilMs
+    }
+
+    fun isTarget(packageName: String?): Boolean = isTargetAt(packageName, System.currentTimeMillis())
+
+    internal fun isTargetAt(packageName: String?, nowMs: Long): Boolean {
+        if (!enabled || packageName.isNullOrEmpty() || packageName == SELF_PACKAGE) return false
         if (targetPackages.contains(packageName)) return true
-        return spoofSystemNlp && targetPackages.isNotEmpty() && SYSTEM_NLP_PACKAGES.contains(packageName)
+        return isSystemNlpSpoofingActive(nowMs) &&
+            targetPackages.isNotEmpty() &&
+            SYSTEM_NLP_PACKAGES.contains(packageName)
     }
 
     fun resolveCoord(packageName: String?): OverrideCoord {
@@ -304,6 +317,7 @@ class HookConfigState {
             blockWifiScan = parsed.blockWifiScan,
             blockNmea = parsed.blockNmea,
             spoofSystemNlp = parsed.spoofSystemNlp,
+            nlpBypassUntilMs = parsed.nlpBypassUntilMs,
             appOverrides = overrides
         )
         publishSnapshotLocked()
@@ -366,6 +380,7 @@ class HookConfigState {
             out["cfg_wifi"] = s.blockWifiScan
             out["cfg_nmea"] = s.blockNmea
             out["cfg_spoof_nlp"] = s.spoofSystemNlp
+            out["cfg_nlp_bypass_until"] = s.nlpBypassUntilMs
             out["cfg_fuse_tripped_rev"] = fuseTrippedAtRevision
             val serializedOverrides = HashMap<String, String>()
             s.appOverrides.forEach { (pkg, coord) ->
@@ -405,6 +420,7 @@ class HookConfigState {
                 blockWifiScan = saved["cfg_wifi"] as? Boolean ?: true,
                 blockNmea = saved["cfg_nmea"] as? Boolean ?: true,
                 spoofSystemNlp = saved["cfg_spoof_nlp"] as? Boolean ?: true,
+                nlpBypassUntilMs = (saved["cfg_nlp_bypass_until"] as? Long)?.coerceAtLeast(0L) ?: 0L,
                 appOverrides = parsedOverrides
             )
             fuseTrippedAtRevision = (saved["cfg_fuse_tripped_rev"] as? Long)?.let {

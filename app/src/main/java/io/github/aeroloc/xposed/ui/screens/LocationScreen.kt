@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
@@ -23,9 +24,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.MyLocation
@@ -33,6 +37,7 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -47,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -174,26 +180,46 @@ fun LocationScreen(
 
     val mapZoomController = remember { MapZoomController() }
     var locatingReal by remember { mutableStateOf(false) }
+    var pendingSearchPlace by remember { mutableStateOf<PlaceSearchItem?>(null) }
 
     val performRealLocate: () -> Unit = {
         if (!locatingReal) {
             locatingReal = true
             scope.launch {
-                val result = RealLocationFetcher.getCurrentLocation(context)
+                val snapshotBefore = AeroLocRepository.config.value
+                val avoidCoords = AeroLocRepository.recentMockCoordinatesSnapshot()
+                val spoofingActive = (snapshotBefore.enabled && snapshotBefore.targetPackages.isNotEmpty()) ||
+                    AeroLocRepository.wasSpoofingRecentlyActive()
+                val result = AeroLocRepository.withSystemNlpTemporarilyBypassed {
+                    RealLocationFetcher.getCurrentLocation(
+                        context = context,
+                        avoidMockCoords = avoidCoords,
+                        spoofingActive = spoofingActive
+                    )
+                }
                 locatingReal = false
                 result.onSuccess { fix ->
+                    pendingSearchPlace = null
+                    val currentAlt = AeroLocRepository.config.value.altitude
                     AeroLocRepository.updateLiveCoordinates(
                         fix.latitude,
                         fix.longitude,
-                        altitude = fix.altitude ?: config.altitude,
-                        forceLocalFlush = true
+                        altitude = fix.altitude ?: currentAlt,
+                        forceLocalFlush = true,
+                        recordAsMock = false
                     )
+                    mapZoomController.centerOn(fix.latitude, fix.longitude)
+                    val msgPt = if (AeroLocRepository.coordSystem.value == CoordSystem.GCJ02) {
+                        CoordTransform.wgs84ToGcj02(fix.latitude, fix.longitude)
+                    } else {
+                        LatLng(fix.latitude, fix.longitude)
+                    }
                     onShowMessage(
                         String.format(
                             Locale.US,
                             "已定位到真实位置: %.5f, %.5f",
-                            fix.latitude,
-                            fix.longitude
+                            msgPt.lat,
+                            msgPt.lng
                         )
                     )
                 }.onFailure { err ->
@@ -225,8 +251,19 @@ fun LocationScreen(
         }
     }
 
-    var latInput by remember { mutableStateOf(String.format(Locale.US, "%.6f", displayPt.lat)) }
-    var lngInput by remember { mutableStateOf(String.format(Locale.US, "%.6f", displayPt.lng)) }
+    val pendingDisplayPt = remember(pendingSearchPlace, coordSystem) {
+        pendingSearchPlace?.let { place ->
+            if (coordSystem == CoordSystem.GCJ02) {
+                CoordTransform.wgs84ToGcj02(place.lat, place.lng)
+            } else {
+                LatLng(place.lat, place.lng)
+            }
+        }
+    }
+    val effectiveInputPt = pendingDisplayPt ?: displayPt
+
+    var latInput by remember { mutableStateOf(String.format(Locale.US, "%.6f", effectiveInputPt.lat)) }
+    var lngInput by remember { mutableStateOf(String.format(Locale.US, "%.6f", effectiveInputPt.lng)) }
     var altInput by remember { mutableStateOf(String.format(Locale.US, "%.1f", config.altitude)) }
 
     var latFocused by remember { mutableStateOf(false) }
@@ -235,10 +272,10 @@ fun LocationScreen(
     val isEditingCoords = latFocused || lngFocused || altFocused
 
     // Protect manual coordinate drafts from 500ms live tick overwrites while user is editing
-    LaunchedEffect(displayPt.lat, displayPt.lng, config.altitude, isEditingCoords) {
+    LaunchedEffect(effectiveInputPt.lat, effectiveInputPt.lng, config.altitude, isEditingCoords) {
         if (!isEditingCoords) {
-            latInput = String.format(Locale.US, "%.6f", displayPt.lat)
-            lngInput = String.format(Locale.US, "%.6f", displayPt.lng)
+            latInput = String.format(Locale.US, "%.6f", effectiveInputPt.lat)
+            lngInput = String.format(Locale.US, "%.6f", effectiveInputPt.lng)
             altInput = String.format(Locale.US, "%.1f", config.altitude)
         }
     }
@@ -460,13 +497,11 @@ fun LocationScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    AeroLocRepository.updateLiveCoordinates(
-                                        result.lat,
-                                        result.lng,
-                                        forceLocalFlush = true
-                                    )
+                                    pendingSearchPlace = result
                                     searchResults = emptyList()
-                                    onShowMessage("已定位至: ${result.displayName.take(24)}")
+                                    focusManager.clearFocus()
+                                    mapZoomController.centerOn(result.lat, result.lng)
+                                    onShowMessage("已预览: ${result.displayName.take(24)}，点击下方“应用坐标”切换")
                                 }
                                 .padding(vertical = 8.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -508,7 +543,10 @@ fun LocationScreen(
                 longitudeWgs84 = config.longitude,
                 tileProvider = tileProvider,
                 isDark = isDark,
+                previewLatitudeWgs84 = pendingSearchPlace?.lat,
+                previewLongitudeWgs84 = pendingSearchPlace?.lng,
                 onMapTapWgs84 = { wgsLat, wgsLng ->
+                    pendingSearchPlace = null
                     AeroLocRepository.updateLiveCoordinates(wgsLat, wgsLng, forceLocalFlush = true)
                 },
                 onCycleTileProvider = {
@@ -577,6 +615,99 @@ fun LocationScreen(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(if (locatingReal) "定位中…" else "真实位置", maxLines = 1)
+                }
+            }
+
+            val pending = pendingSearchPlace
+            val pendingPt = pendingDisplayPt
+            if (pending != null && pendingPt != null) {
+                val previewBg = if (isDark) {
+                    Color.White.copy(alpha = 0.06f)
+                } else {
+                    Color.Black.copy(alpha = 0.035f)
+                }
+                val previewBorder = AtmosphericTokens.statusWarning(isDark).copy(alpha = if (isDark) 0.48f else 0.42f)
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = previewBg,
+                    border = BorderStroke(0.75.dp, previewBorder)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "待应用位置 · ${pending.displayName}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%.6f, %.6f (%s)",
+                                    pendingPt.lat,
+                                    pendingPt.lng,
+                                    coordSystem.label
+                                ),
+                                style = TabularCompactStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CouiButton(
+                                modifier = Modifier.weight(0.9f),
+                                style = CouiButtonStyle.Secondary,
+                                onClick = {
+                                    pendingSearchPlace = null
+                                    mapZoomController.centerOn(config.latitude, config.longitude)
+                                    onShowMessage("已取消搜索位置预览")
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("取消", maxLines = 1)
+                            }
+                            CouiButton(
+                                modifier = Modifier.weight(1.4f),
+                                style = CouiButtonStyle.Primary,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    AeroLocRepository.updateLiveCoordinates(
+                                        pending.lat,
+                                        pending.lng,
+                                        forceLocalFlush = true
+                                    )
+                                    mapZoomController.centerOn(pending.lat, pending.lng)
+                                    pendingSearchPlace = null
+                                    onShowMessage("已切换定位至: ${pending.displayName.take(24)}")
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("应用坐标", maxLines = 1)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -669,7 +800,9 @@ fun LocationScreen(
                             LatLng(parsedLat, parsedLng)
                         }
                         focusManager.clearFocus()
+                        pendingSearchPlace = null
                         AeroLocRepository.updateLiveCoordinates(wgs.lat, wgs.lng, parsedAlt, forceLocalFlush = true)
+                        mapZoomController.centerOn(wgs.lat, wgs.lng)
                         onShowMessage("已更新目标坐标")
                     }
                 ) {
@@ -697,12 +830,14 @@ fun LocationScreen(
                     }
                     CouiItem(
                         onClick = {
+                            pendingSearchPlace = null
                             AeroLocRepository.updateLiveCoordinates(
                                 fav.latitude,
                                 fav.longitude,
                                 fav.altitude,
                                 forceLocalFlush = true
                             )
+                            mapZoomController.centerOn(fav.latitude, fav.longitude)
                             onShowMessage("已切换至 ${fav.name}")
                         },
                         title = { Text(fav.name, color = pageColors.title, fontWeight = FontWeight.Medium) },

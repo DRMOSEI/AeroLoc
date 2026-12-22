@@ -9,9 +9,11 @@ import android.os.SystemClock
 import android.os.UserManager
 import io.github.aeroloc.xposed.model.AppOverride
 import io.github.aeroloc.xposed.model.CoordSystem
+import io.github.aeroloc.xposed.model.CoordTransform
 import io.github.aeroloc.xposed.model.CoordValidator
 import io.github.aeroloc.xposed.model.FavoriteLocation
 import io.github.aeroloc.xposed.model.HookedTargetSnapshot
+import io.github.aeroloc.xposed.model.LatLng
 import io.github.aeroloc.xposed.model.LoopMode
 import io.github.aeroloc.xposed.model.MockConfig
 import io.github.aeroloc.xposed.model.RouteWaypoint
@@ -22,11 +24,17 @@ import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.HotReloadResult
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -37,9 +45,18 @@ import java.util.concurrent.atomic.AtomicInteger
 
 object AeroLocRepository {
     private const val LOCAL_DISK_FLUSH_INTERVAL_MS = 5_000L
+    private const val MAX_RECENT_MOCK_COORDS = 8
+    private const val RECENT_MOCK_DEDUPE_METERS = 25.0
+    private const val RECENT_SPOOFING_WINDOW_MS = 120_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val registrationLock = Any()
+    private val realLocateBypassMutex = Mutex()
+    private val recentMockLock = Any()
+    private val recentMockCoords = ArrayDeque<LatLng>()
+
+    @Volatile
+    private var lastSpoofingActiveElapsedMs: Long = 0L
 
     // Dedicated single-threaded preferences writer with monotonic revision guards (H5)
     private val prefsWriteExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -114,6 +131,43 @@ object AeroLocRepository {
         registerXposedServiceIfNeeded()
     }
 
+    private fun recordMockCoordIfActive(cfg: MockConfig) {
+        if (cfg.enabled && cfg.targetPackages.isNotEmpty()) {
+            lastSpoofingActiveElapsedMs = SystemClock.elapsedRealtime()
+            recordMockCoord(cfg.latitude, cfg.longitude)
+        }
+    }
+
+    private fun recordMockCoord(lat: Double, lng: Double) {
+        if (!CoordValidator.isValidLat(lat) || !CoordValidator.isValidLng(lng)) return
+        synchronized(recentMockLock) {
+            val iter = recentMockCoords.iterator()
+            while (iter.hasNext()) {
+                val existing = iter.next()
+                if (CoordTransform.haversineMeters(existing.lat, existing.lng, lat, lng) < RECENT_MOCK_DEDUPE_METERS) {
+                    iter.remove()
+                }
+            }
+            recentMockCoords.addFirst(LatLng(lat, lng))
+            while (recentMockCoords.size > MAX_RECENT_MOCK_COORDS) {
+                recentMockCoords.removeLast()
+            }
+        }
+    }
+
+    fun recentMockCoordinatesSnapshot(): List<LatLng> {
+        return synchronized(recentMockLock) { recentMockCoords.toList() }
+    }
+
+    fun wasSpoofingRecentlyActive(windowMs: Long = RECENT_SPOOFING_WINDOW_MS): Boolean {
+        val cur = _config.value
+        if (cur.enabled && cur.targetPackages.isNotEmpty()) return true
+        val lastMs = lastSpoofingActiveElapsedMs
+        if (lastMs <= 0L) return false
+        val elapsed = SystemClock.elapsedRealtime() - lastMs
+        return elapsed in 0L..windowMs
+    }
+
     private fun ensureLocalStateLoaded(app: Context) {
         if (!isUserUnlocked(app)) return
         if (!localStateLoaded) {
@@ -121,7 +175,13 @@ object AeroLocRepository {
             loadLocalUiState(app)
             if (remotePrefs == null) {
                 readConfigFromPrefs(getLocalFallbackPrefs(app))?.let { loaded ->
-                    _config.value = loaded
+                    val cleaned = if (loaded.nlpBypassUntilMs > 0L) {
+                        loaded.copy(spoofSystemNlp = true, nlpBypassUntilMs = 0L)
+                    } else {
+                        loaded
+                    }
+                    _config.value = cleaned
+                    recordMockCoordIfActive(cleaned)
                 }
             }
         }
@@ -229,13 +289,34 @@ object AeroLocRepository {
         val remoteCfg = readConfigFromPrefs(rp)
 
         if (remoteCfg == null || pendingLocalSync || localCfg.revision > remoteCfg.revision) {
-            _config.value = localCfg
-            enqueueRemoteSnapshotWrite(rp, localCfg)
+            val cleaned = if (localCfg.nlpBypassUntilMs > 0L) {
+                localCfg.copy(spoofSystemNlp = true, nlpBypassUntilMs = 0L, revision = localCfg.revision + 1L)
+            } else {
+                localCfg
+            }
+            _config.value = cleaned
+            recordMockCoordIfActive(cleaned)
+            enqueueRemoteSnapshotWrite(rp, cleaned)
             localPrefs?.let { lp ->
-                enqueueLocalSnapshotWrite(lp, localCfg, pendingLocalSync = false)
+                enqueueLocalSnapshotWrite(lp, cleaned, pendingLocalSync = false)
+            }
+        } else if (remoteCfg.nlpBypassUntilMs > 0L) {
+            // Self-heal if the app was killed mid real-location NLP bypass.
+            val healed = remoteCfg.copy(
+                revision = remoteCfg.revision + 1L,
+                updatedAt = System.currentTimeMillis(),
+                spoofSystemNlp = true,
+                nlpBypassUntilMs = 0L
+            )
+            _config.value = healed
+            recordMockCoordIfActive(healed)
+            enqueueRemoteSnapshotWrite(rp, healed)
+            localPrefs?.let { lp ->
+                enqueueLocalSnapshotWrite(lp, healed, pendingLocalSync = false)
             }
         } else {
             _config.value = remoteCfg
+            recordMockCoordIfActive(remoteCfg)
             prefsWriteExecutor.execute {
                 if (remoteCfg.revision > lastWrittenRemoteRevision) {
                     lastWrittenRemoteRevision = remoteCfg.revision
@@ -377,16 +458,71 @@ object AeroLocRepository {
     }
 
     fun updateConfig(transform: (MockConfig) -> MockConfig) {
+        val prev = _config.value
         val next = _config.updateAndGet { current ->
             val updated = transform(current)
             CoordValidator.sanitizeConfig(
                 updated.copy(
                     revision = current.revision + 1L,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = System.currentTimeMillis(),
+                    nlpBypassUntilMs = 0L
                 )
             )
         }
+        if (prev.enabled && prev.targetPackages.isNotEmpty()) {
+            recordMockCoordIfActive(prev)
+        }
+        recordMockCoordIfActive(next)
         syncConfig(next)
+    }
+
+    /**
+     * Temporarily bypasses system NLP / GMS spoofing in RemotePreferences while AeroLoc fetches the
+     * device's genuine real location, without toggling the user's persisted UI switch or unspoofing
+     * explicit target apps. Carries an auto-expiring [MockConfig.nlpBypassUntilMs] TTL for crash safety
+     * and always restores in a NonCancellable finally block.
+     */
+    suspend fun <T> withSystemNlpTemporarilyBypassed(
+        bypassTtlMs: Long = 15_000L,
+        propagationDelayMs: Long = 250L,
+        block: suspend () -> T
+    ): T = realLocateBypassMutex.withLock {
+        val rp = remotePrefs
+        val current = _config.value
+        if (rp == null || !current.enabled || !current.spoofSystemNlp || current.targetPackages.isEmpty()) {
+            return@withLock block()
+        }
+
+        val bumped = _config.updateAndGet { cur ->
+            cur.copy(
+                revision = cur.revision + 1L,
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+        val bypassSnapshot = bumped.copy(
+            spoofSystemNlp = false,
+            nlpBypassUntilMs = System.currentTimeMillis() + bypassTtlMs
+        )
+        awaitRemoteSnapshotWrite(rp, bypassSnapshot)
+        if (propagationDelayMs > 0L) {
+            delay(propagationDelayMs)
+        }
+
+        try {
+            block()
+        } finally {
+            withContext(NonCancellable) {
+                val restoreRp = remotePrefs ?: rp
+                val restored = _config.updateAndGet { cur ->
+                    cur.copy(
+                        revision = cur.revision + 1L,
+                        updatedAt = System.currentTimeMillis(),
+                        nlpBypassUntilMs = 0L
+                    )
+                }
+                awaitRemoteSnapshotWrite(restoreRp, restored)
+            }
+        }
     }
 
     /**
@@ -400,7 +536,8 @@ object AeroLocRepository {
         altitude: Double = _config.value.altitude,
         speed: Float = _config.value.speed,
         bearing: Float = _config.value.bearing,
-        forceLocalFlush: Boolean = false
+        forceLocalFlush: Boolean = false,
+        recordAsMock: Boolean = true
     ) {
         if (!CoordValidator.isValidLat(latitude) || !CoordValidator.isValidLng(longitude)) {
             return
@@ -419,6 +556,10 @@ object AeroLocRepository {
                 speed = safeSpeed,
                 bearing = safeBearing
             )
+        }
+
+        if (recordAsMock) {
+            recordMockCoordIfActive(next)
         }
 
         val rp = remotePrefs
@@ -491,6 +632,26 @@ object AeroLocRepository {
                 enqueueLocalSnapshotWrite(lp, config, pendingLocalSync = !hasRemote)
             }
         }
+    }
+
+    private suspend fun awaitRemoteSnapshotWrite(rp: SharedPreferences, config: MockConfig) {
+        val done = CompletableDeferred<Unit>()
+        prefsWriteExecutor.execute {
+            try {
+                if (config.revision >= lastWrittenRemoteRevision) {
+                    runCatching {
+                        pushConfigToPrefs(rp, config, useCommit = true)
+                        lastWrittenRemoteRevision = config.revision
+                        markSyncHealthy()
+                    }.onFailure { err ->
+                        recordSyncError("远程配置同步失败: ${err.message}")
+                    }
+                }
+            } finally {
+                done.complete(Unit)
+            }
+        }
+        done.await()
     }
 
     private fun enqueueRemoteLiveWrite(rp: SharedPreferences, config: MockConfig) {

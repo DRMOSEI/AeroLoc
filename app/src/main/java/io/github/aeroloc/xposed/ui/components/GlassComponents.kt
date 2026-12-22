@@ -274,9 +274,14 @@ private object MapTileStore {
 
 class MapZoomController {
     private var onZoomDelta: ((Double) -> Unit)? = null
+    private var onCenterTo: ((Double, Double) -> Unit)? = null
 
-    internal fun attach(handler: ((Double) -> Unit)?) {
-        onZoomDelta = handler
+    internal fun attach(
+        zoomHandler: ((Double) -> Unit)?,
+        centerHandler: ((Double, Double) -> Unit)? = null
+    ) {
+        onZoomDelta = zoomHandler
+        onCenterTo = centerHandler
     }
 
     fun zoomIn() {
@@ -285,6 +290,12 @@ class MapZoomController {
 
     fun zoomOut() {
         onZoomDelta?.invoke(-1.0)
+    }
+
+    fun centerOn(latitudeWgs84: Double, longitudeWgs84: Double) {
+        if (CoordValidator.isValidLat(latitudeWgs84) && CoordValidator.isValidLng(longitudeWgs84)) {
+            onCenterTo?.invoke(latitudeWgs84, longitudeWgs84)
+        }
     }
 }
 
@@ -302,6 +313,8 @@ fun MapPickerWebView(
     isDark: Boolean,
     waypoints: List<RouteWaypoint> = emptyList(),
     routeMode: Boolean = false,
+    previewLatitudeWgs84: Double? = null,
+    previewLongitudeWgs84: Double? = null,
     onMapTapWgs84: (Double, Double) -> Unit,
     onCycleTileProvider: (() -> Unit)? = null,
     zoomController: MapZoomController? = null,
@@ -321,6 +334,11 @@ fun MapPickerWebView(
     val latestOnMapTap by rememberUpdatedState(onMapTapWgs84)
     val latestCanvasSize by rememberUpdatedState(canvasSize)
 
+    val hasPreview = previewLatitudeWgs84 != null &&
+        previewLongitudeWgs84 != null &&
+        CoordValidator.isValidLat(previewLatitudeWgs84) &&
+        CoordValidator.isValidLng(previewLongitudeWgs84)
+
     // Keep zoom within provider bounds when switching tile providers
     LaunchedEffect(tileProvider) {
         val minZ = MapProjection.minZoom(tileProvider).toDouble()
@@ -328,9 +346,9 @@ fun MapPickerWebView(
         zoom = zoom.coerceIn(minZ, maxZ)
     }
 
-    // Auto-center on initial load or large coordinate jumps (> 1500m, e.g., search / real locate / favorite)
+    // Auto-center on initial load or large coordinate jumps (> 1500m), unless previewing a search result
     LaunchedEffect(safeLat, safeLng) {
-        if (!hasInitializedCenter || CoordTransform.haversineMeters(centerLat, centerLng, safeLat, safeLng) > 1500.0) {
+        if (!hasInitializedCenter || (!hasPreview && CoordTransform.haversineMeters(centerLat, centerLng, safeLat, safeLng) > 1500.0)) {
             centerLat = safeLat
             centerLng = safeLng
             hasInitializedCenter = true
@@ -338,14 +356,21 @@ fun MapPickerWebView(
     }
 
     DisposableEffect(zoomController) {
-        zoomController?.attach { delta ->
-            val provider = latestTileProvider
-            val minZ = MapProjection.minZoom(provider).toDouble()
-            val maxZ = MapProjection.maxZoom(provider).toDouble()
-            zoom = (floor(zoom + 0.5) + delta).coerceIn(minZ, maxZ)
-        }
+        zoomController?.attach(
+            zoomHandler = { delta ->
+                val provider = latestTileProvider
+                val minZ = MapProjection.minZoom(provider).toDouble()
+                val maxZ = MapProjection.maxZoom(provider).toDouble()
+                zoom = (floor(zoom + 0.5) + delta).coerceIn(minZ, maxZ)
+            },
+            centerHandler = { lat, lng ->
+                centerLat = CoordValidator.sanitizeLat(lat)
+                centerLng = CoordValidator.sanitizeLng(lng)
+                hasInitializedCenter = true
+            }
+        )
         onDispose {
-            zoomController?.attach(null)
+            zoomController?.attach(null, null)
         }
     }
 
@@ -592,6 +617,18 @@ fun MapPickerWebView(
             drawCircle(color = accentColor.copy(alpha = 0.22f), radius = 14.dp.toPx(), center = markerOffset)
             drawCircle(color = Color.White, radius = 9.dp.toPx(), center = markerOffset)
             drawCircle(color = accentColor, radius = 6.5.dp.toPx(), center = markerOffset)
+
+            // 4. Optional pending search preview marker (shown before user clicks "应用坐标")
+            if (previewLatitudeWgs84 != null &&
+                previewLongitudeWgs84 != null &&
+                CoordValidator.isValidLat(previewLatitudeWgs84) &&
+                CoordValidator.isValidLng(previewLongitudeWgs84)
+            ) {
+                val previewOffset = wgs84ToScreen(previewLatitudeWgs84, previewLongitudeWgs84)
+                drawCircle(color = waypointColor.copy(alpha = 0.26f), radius = 16.dp.toPx(), center = previewOffset)
+                drawCircle(color = Color.White, radius = 9.5.dp.toPx(), center = previewOffset)
+                drawCircle(color = waypointColor, radius = 6.8.dp.toPx(), center = previewOffset)
+            }
         }
 
         // Compact offline / tile-unavailable hint pill (auto-hides once tiles load)
@@ -635,6 +672,11 @@ fun MapPickerWebView(
             }
         }
 
+        val hasPreviewPin = previewLatitudeWgs84 != null &&
+            previewLongitudeWgs84 != null &&
+            CoordValidator.isValidLat(previewLatitudeWgs84) &&
+            CoordValidator.isValidLng(previewLongitudeWgs84)
+
         // Floating corner hint indicating map mode & tile source
         Surface(
             modifier = Modifier
@@ -645,7 +687,11 @@ fun MapPickerWebView(
             border = BorderStroke(0.75.dp, mapBorderColor)
         ) {
             Text(
-                text = if (routeMode) "点击地图添加航点 · ${tileProvider.label}" else "点击地图选点 · ${tileProvider.label}",
+                text = when {
+                    routeMode -> "点击地图添加航点 · ${tileProvider.label}"
+                    hasPreviewPin -> "待应用预览 · ${tileProvider.label}"
+                    else -> "点击地图选点 · ${tileProvider.label}"
+                },
                 color = overlayTextColor,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

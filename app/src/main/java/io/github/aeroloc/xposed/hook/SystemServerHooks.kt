@@ -829,60 +829,18 @@ object SystemServerHooks {
         }
 
         // 3. LocationProviderManager.onReportLocation(LocationResult)
+        // Only record live LPM instances for hot-reload tracking; do NOT mutate LocationResult here,
+        // because onReportLocation writes into LocationProviderManager.mLastLocations and
+        // PassiveLocationProviderManager globally, which poisons non-target callers (including
+        // AeroLoc's own "real location" lookup) with stale mock coordinates. Per-caller / per-registration
+        // spoofing is already enforced in getLastLocation, getCurrentLocation, Registration delivery,
+        // Transport.deliverOnLocationChanged, and FixPusher.
         val onReportMethods = safeDeclaredMethods(lpmClass)
             .filter { it.name == "onReportLocation" && !Modifier.isAbstract(it.modifiers) }
         if (onReportMethods.isEmpty()) metrics.skipped++
         onReportMethods.forEach { method ->
             specs.add(HookSpec(hookIdFor(method), method, XposedInterface.Hooker { chain ->
-                val lpm = chain.thisObject
-                if (lpm != null) {
-                    seenLpms.add(lpm)
-                }
-                val cfg = configState.snapshot
-                if (lpm != null && cfg.enabled && cfg.spoofSystemNlp && cfg.targetPackages.isNotEmpty()) {
-                    val activeRegs = extractRegistrationsFromLpm(lpm).filter { isRegistrationActive(it) }
-                    val hasInProcessReg = activeRegs.any { isInProcessSystemServerRegistration(it) }
-                    val activePkgs = activeRegs.map { extractPackageNameFromRegistration(it, cfg) }
-                    val hasNonTargetActive = activePkgs.any { !cfg.isTarget(it) }
-                    if (activeRegs.isNotEmpty() && !hasInProcessReg && !hasNonTargetActive) {
-                        val distinctTargetPkgs = activePkgs.filterNotNull().distinct()
-                        val overridePkg = if (distinctTargetPkgs.size == 1) distinctTargetPkgs[0] else null
-                        val providerName = extractProviderName(lpm)
-                        val args = chain.args.toTypedArray()
-                        var replaced = false
-                        for (i in args.indices) {
-                            val arg = args[i] ?: continue
-                            if (arg.javaClass.name == "android.location.LocationResult") {
-                                val spoofed = LocationSynthesizer.createLocationResult(
-                                    classLoader = classLoader,
-                                    config = cfg,
-                                    packageName = overridePkg,
-                                    originalResult = arg,
-                                    fallbackProvider = providerName
-                                )
-                                if (spoofed != null) {
-                                    args[i] = spoofed
-                                    replaced = true
-                                }
-                            } else if (arg is Location) {
-                                args[i] = LocationSynthesizer.createLocation(cfg, overridePkg, arg.provider ?: providerName, arg)
-                                replaced = true
-                            }
-                        }
-                        if (replaced) {
-                            val coord = cfg.resolveCoord(overridePkg)
-                            logInterceptHit(
-                                logger,
-                                overridePkg ?: "system_nlp_all",
-                                "LPM.onReportLocation",
-                                providerName,
-                                coord.latitude,
-                                coord.longitude
-                            )
-                            return@Hooker chain.proceed(args)
-                        }
-                    }
-                }
+                chain.thisObject?.let { seenLpms.add(it) }
                 chain.proceed()
             }))
             metrics.installed++
