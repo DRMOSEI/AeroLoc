@@ -116,6 +116,14 @@ private fun formatCardinalCoordinates(lat: Double, lng: Double): String {
     return String.format(Locale.US, "%.6f° %s, %.6f° %s", abs(lat), latHem, abs(lng), lngHem)
 }
 
+private data class PendingLocationPreview(
+    val label: String,
+    val latitudeWgs84: Double,
+    val longitudeWgs84: Double,
+    val altitude: Double? = null,
+    val isRealLocation: Boolean = false
+)
+
 @Composable
 fun LocationScreen(
     contentPadding: PaddingValues,
@@ -180,7 +188,7 @@ fun LocationScreen(
 
     val mapZoomController = remember { MapZoomController() }
     var locatingReal by remember { mutableStateOf(false) }
-    var pendingSearchPlace by remember { mutableStateOf<PlaceSearchItem?>(null) }
+    var pendingPreview by remember { mutableStateOf<PendingLocationPreview?>(null) }
 
     val performRealLocate: () -> Unit = {
         if (!locatingReal) {
@@ -199,15 +207,16 @@ fun LocationScreen(
                 }
                 locatingReal = false
                 result.onSuccess { fix ->
-                    pendingSearchPlace = null
-                    val currentAlt = AeroLocRepository.config.value.altitude
-                    AeroLocRepository.updateLiveCoordinates(
-                        fix.latitude,
-                        fix.longitude,
-                        altitude = fix.altitude ?: currentAlt,
-                        forceLocalFlush = true,
-                        recordAsMock = false
+                    // Preview real location on map without overwriting the active mock location
+                    // until the user explicitly clicks "应用坐标".
+                    pendingPreview = PendingLocationPreview(
+                        label = "真实位置",
+                        latitudeWgs84 = fix.latitude,
+                        longitudeWgs84 = fix.longitude,
+                        altitude = fix.altitude?.takeIf { CoordValidator.isValidAlt(it) },
+                        isRealLocation = true
                     )
+                    focusManager.clearFocus()
                     mapZoomController.centerOn(fix.latitude, fix.longitude)
                     val msgPt = if (AeroLocRepository.coordSystem.value == CoordSystem.GCJ02) {
                         CoordTransform.wgs84ToGcj02(fix.latitude, fix.longitude)
@@ -217,7 +226,7 @@ fun LocationScreen(
                     onShowMessage(
                         String.format(
                             Locale.US,
-                            "已定位到真实位置: %.5f, %.5f",
+                            "已预览真实位置: %.5f, %.5f（未切换虚拟定位）",
                             msgPt.lat,
                             msgPt.lng
                         )
@@ -251,20 +260,21 @@ fun LocationScreen(
         }
     }
 
-    val pendingDisplayPt = remember(pendingSearchPlace, coordSystem) {
-        pendingSearchPlace?.let { place ->
+    val pendingDisplayPt = remember(pendingPreview, coordSystem) {
+        pendingPreview?.let { preview ->
             if (coordSystem == CoordSystem.GCJ02) {
-                CoordTransform.wgs84ToGcj02(place.lat, place.lng)
+                CoordTransform.wgs84ToGcj02(preview.latitudeWgs84, preview.longitudeWgs84)
             } else {
-                LatLng(place.lat, place.lng)
+                LatLng(preview.latitudeWgs84, preview.longitudeWgs84)
             }
         }
     }
     val effectiveInputPt = pendingDisplayPt ?: displayPt
+    val effectiveInputAlt = pendingPreview?.altitude ?: config.altitude
 
     var latInput by remember { mutableStateOf(String.format(Locale.US, "%.6f", effectiveInputPt.lat)) }
     var lngInput by remember { mutableStateOf(String.format(Locale.US, "%.6f", effectiveInputPt.lng)) }
-    var altInput by remember { mutableStateOf(String.format(Locale.US, "%.1f", config.altitude)) }
+    var altInput by remember { mutableStateOf(String.format(Locale.US, "%.1f", effectiveInputAlt)) }
 
     var latFocused by remember { mutableStateOf(false) }
     var lngFocused by remember { mutableStateOf(false) }
@@ -272,11 +282,11 @@ fun LocationScreen(
     val isEditingCoords = latFocused || lngFocused || altFocused
 
     // Protect manual coordinate drafts from 500ms live tick overwrites while user is editing
-    LaunchedEffect(effectiveInputPt.lat, effectiveInputPt.lng, config.altitude, isEditingCoords) {
+    LaunchedEffect(effectiveInputPt.lat, effectiveInputPt.lng, effectiveInputAlt, isEditingCoords) {
         if (!isEditingCoords) {
             latInput = String.format(Locale.US, "%.6f", effectiveInputPt.lat)
             lngInput = String.format(Locale.US, "%.6f", effectiveInputPt.lng)
-            altInput = String.format(Locale.US, "%.1f", config.altitude)
+            altInput = String.format(Locale.US, "%.1f", effectiveInputAlt)
         }
     }
 
@@ -465,8 +475,8 @@ fun LocationScreen(
                                 source = source,
                                 amapKey = amapApiKey,
                                 tencentKey = tencentApiKey,
-                                nearLat = config.latitude,
-                                nearLng = config.longitude,
+                                nearLat = pendingPreview?.latitudeWgs84 ?: config.latitude,
+                                nearLng = pendingPreview?.longitudeWgs84 ?: config.longitude,
                                 baiduKey = baiduApiKey
                             )
                             searching = false
@@ -497,7 +507,11 @@ fun LocationScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    pendingSearchPlace = result
+                                    pendingPreview = PendingLocationPreview(
+                                        label = result.displayName,
+                                        latitudeWgs84 = result.lat,
+                                        longitudeWgs84 = result.lng
+                                    )
                                     searchResults = emptyList()
                                     focusManager.clearFocus()
                                     mapZoomController.centerOn(result.lat, result.lng)
@@ -543,11 +557,17 @@ fun LocationScreen(
                 longitudeWgs84 = config.longitude,
                 tileProvider = tileProvider,
                 isDark = isDark,
-                previewLatitudeWgs84 = pendingSearchPlace?.lat,
-                previewLongitudeWgs84 = pendingSearchPlace?.lng,
+                previewLatitudeWgs84 = pendingPreview?.latitudeWgs84,
+                previewLongitudeWgs84 = pendingPreview?.longitudeWgs84,
+                previewIsRealLocation = pendingPreview?.isRealLocation == true,
                 onMapTapWgs84 = { wgsLat, wgsLng ->
-                    pendingSearchPlace = null
-                    AeroLocRepository.updateLiveCoordinates(wgsLat, wgsLng, forceLocalFlush = true)
+                    pendingPreview = PendingLocationPreview(
+                        label = "地图选点",
+                        latitudeWgs84 = wgsLat,
+                        longitudeWgs84 = wgsLng
+                    )
+                    focusManager.clearFocus()
+                    onShowMessage("已选点预览，点击下方“应用坐标”切换")
                 },
                 onCycleTileProvider = {
                     val entries = TileProvider.entries
@@ -618,7 +638,7 @@ fun LocationScreen(
                 }
             }
 
-            val pending = pendingSearchPlace
+            val pending = pendingPreview
             val pendingPt = pendingDisplayPt
             if (pending != null && pendingPt != null) {
                 val previewBg = if (isDark) {
@@ -626,7 +646,12 @@ fun LocationScreen(
                 } else {
                     Color.Black.copy(alpha = 0.035f)
                 }
-                val previewBorder = AtmosphericTokens.statusWarning(isDark).copy(alpha = if (isDark) 0.48f else 0.42f)
+                val previewAccent = if (pending.isRealLocation) {
+                    AtmosphericTokens.statusSuccess(isDark)
+                } else {
+                    AtmosphericTokens.statusWarning(isDark)
+                }
+                val previewBorder = previewAccent.copy(alpha = if (isDark) 0.48f else 0.42f)
                 Spacer(Modifier.height(10.dp))
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -642,7 +667,11 @@ fun LocationScreen(
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "待应用位置 · ${pending.displayName}",
+                                text = if (pending.isRealLocation) {
+                                    "预览真实位置（未切换虚拟定位）"
+                                } else {
+                                    "待应用位置 · ${pending.label}"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -650,13 +679,24 @@ fun LocationScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "%.6f, %.6f (%s)",
-                                    pendingPt.lat,
-                                    pendingPt.lng,
-                                    coordSystem.label
-                                ),
+                                text = if (pending.altitude != null) {
+                                    String.format(
+                                        Locale.US,
+                                        "%.6f, %.6f · 海拔 %.1fm (%s)",
+                                        pendingPt.lat,
+                                        pendingPt.lng,
+                                        pending.altitude,
+                                        coordSystem.label
+                                    )
+                                } else {
+                                    String.format(
+                                        Locale.US,
+                                        "%.6f, %.6f (%s)",
+                                        pendingPt.lat,
+                                        pendingPt.lng,
+                                        coordSystem.label
+                                    )
+                                },
                                 style = TabularCompactStyle,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -670,9 +710,9 @@ fun LocationScreen(
                                 modifier = Modifier.weight(0.9f),
                                 style = CouiButtonStyle.Secondary,
                                 onClick = {
-                                    pendingSearchPlace = null
+                                    pendingPreview = null
                                     mapZoomController.centerOn(config.latitude, config.longitude)
-                                    onShowMessage("已取消搜索位置预览")
+                                    onShowMessage("已取消预览，保持当前虚拟定位")
                                 }
                             ) {
                                 Icon(
@@ -688,14 +728,17 @@ fun LocationScreen(
                                 style = CouiButtonStyle.Primary,
                                 onClick = {
                                     focusManager.clearFocus()
+                                    val currentAlt = AeroLocRepository.config.value.altitude
                                     AeroLocRepository.updateLiveCoordinates(
-                                        pending.lat,
-                                        pending.lng,
-                                        forceLocalFlush = true
+                                        pending.latitudeWgs84,
+                                        pending.longitudeWgs84,
+                                        altitude = pending.altitude ?: currentAlt,
+                                        forceLocalFlush = true,
+                                        recordAsMock = !pending.isRealLocation
                                     )
-                                    mapZoomController.centerOn(pending.lat, pending.lng)
-                                    pendingSearchPlace = null
-                                    onShowMessage("已切换定位至: ${pending.displayName.take(24)}")
+                                    mapZoomController.centerOn(pending.latitudeWgs84, pending.longitudeWgs84)
+                                    pendingPreview = null
+                                    onShowMessage("已切换定位至: ${pending.label.take(24)}")
                                 }
                             ) {
                                 Icon(
@@ -799,9 +842,24 @@ fun LocationScreen(
                         } else {
                             LatLng(parsedLat, parsedLng)
                         }
+                        val applyingRealPreview = pendingPreview?.let { preview ->
+                            preview.isRealLocation &&
+                                CoordTransform.haversineMeters(
+                                    wgs.lat,
+                                    wgs.lng,
+                                    preview.latitudeWgs84,
+                                    preview.longitudeWgs84
+                                ) < 5.0
+                        } == true
                         focusManager.clearFocus()
-                        pendingSearchPlace = null
-                        AeroLocRepository.updateLiveCoordinates(wgs.lat, wgs.lng, parsedAlt, forceLocalFlush = true)
+                        pendingPreview = null
+                        AeroLocRepository.updateLiveCoordinates(
+                            wgs.lat,
+                            wgs.lng,
+                            parsedAlt,
+                            forceLocalFlush = true,
+                            recordAsMock = !applyingRealPreview
+                        )
                         mapZoomController.centerOn(wgs.lat, wgs.lng)
                         onShowMessage("已更新目标坐标")
                     }
@@ -830,7 +888,7 @@ fun LocationScreen(
                     }
                     CouiItem(
                         onClick = {
-                            pendingSearchPlace = null
+                            pendingPreview = null
                             AeroLocRepository.updateLiveCoordinates(
                                 fav.latitude,
                                 fav.longitude,

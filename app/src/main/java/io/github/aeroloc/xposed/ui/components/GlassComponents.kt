@@ -315,6 +315,7 @@ fun MapPickerWebView(
     routeMode: Boolean = false,
     previewLatitudeWgs84: Double? = null,
     previewLongitudeWgs84: Double? = null,
+    previewIsRealLocation: Boolean = false,
     onMapTapWgs84: (Double, Double) -> Unit,
     onCycleTileProvider: (() -> Unit)? = null,
     zoomController: MapZoomController? = null,
@@ -618,16 +619,21 @@ fun MapPickerWebView(
             drawCircle(color = Color.White, radius = 9.dp.toPx(), center = markerOffset)
             drawCircle(color = accentColor, radius = 6.5.dp.toPx(), center = markerOffset)
 
-            // 4. Optional pending search preview marker (shown before user clicks "应用坐标")
+            // 4. Optional pending preview marker (real location / search / map tap, shown before user clicks "应用坐标")
             if (previewLatitudeWgs84 != null &&
                 previewLongitudeWgs84 != null &&
                 CoordValidator.isValidLat(previewLatitudeWgs84) &&
                 CoordValidator.isValidLng(previewLongitudeWgs84)
             ) {
+                val previewPinColor = if (previewIsRealLocation) {
+                    AtmosphericTokens.statusSuccess(isDark)
+                } else {
+                    waypointColor
+                }
                 val previewOffset = wgs84ToScreen(previewLatitudeWgs84, previewLongitudeWgs84)
-                drawCircle(color = waypointColor.copy(alpha = 0.26f), radius = 16.dp.toPx(), center = previewOffset)
+                drawCircle(color = previewPinColor.copy(alpha = 0.26f), radius = 16.dp.toPx(), center = previewOffset)
                 drawCircle(color = Color.White, radius = 9.5.dp.toPx(), center = previewOffset)
-                drawCircle(color = waypointColor, radius = 6.8.dp.toPx(), center = previewOffset)
+                drawCircle(color = previewPinColor, radius = 6.8.dp.toPx(), center = previewOffset)
             }
         }
 
@@ -689,6 +695,7 @@ fun MapPickerWebView(
             Text(
                 text = when {
                     routeMode -> "点击地图添加航点 · ${tileProvider.label}"
+                    hasPreviewPin && previewIsRealLocation -> "预览真实位置 · ${tileProvider.label}"
                     hasPreviewPin -> "待应用预览 · ${tileProvider.label}"
                     else -> "点击地图选点 · ${tileProvider.label}"
                 },
