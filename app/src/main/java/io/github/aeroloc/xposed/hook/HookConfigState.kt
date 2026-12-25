@@ -133,8 +133,9 @@ class HookConfigState {
 
     fun updateFromPreferences(prefs: SharedPreferences) {
         synchronized(updateLock) {
-            val rawSnapshotJson = runCatching { prefs.getString(ConfigKeys.KEY_CONFIG_SNAPSHOT, null) }.getOrNull()
-            val rawLiveJson = runCatching { prefs.getString(ConfigKeys.KEY_LIVE_PACKET, null) }.getOrNull()
+            // A failed initial read must reach the startup retry, not look like an empty legacy group.
+            val rawSnapshotJson = prefs.getString(ConfigKeys.KEY_CONFIG_SNAPSHOT, null)
+            val rawLiveJson = prefs.getString(ConfigKeys.KEY_LIVE_PACKET, null)
 
             if (!rawSnapshotJson.isNullOrBlank()) {
                 applyConfigSnapshotJsonLocked(rawSnapshotJson)
@@ -198,12 +199,12 @@ class HookConfigState {
         }
         when (key) {
             ConfigKeys.KEY_LIVE_PACKET -> {
-                val raw = runCatching { prefs.getString(ConfigKeys.KEY_LIVE_PACKET, null) }.getOrNull()
+                val raw = prefs.getString(ConfigKeys.KEY_LIVE_PACKET, null)
                 applyLivePacketJson(raw)
                 return
             }
             ConfigKeys.KEY_CONFIG_SNAPSHOT -> {
-                val raw = runCatching { prefs.getString(ConfigKeys.KEY_CONFIG_SNAPSHOT, null) }.getOrNull()
+                val raw = prefs.getString(ConfigKeys.KEY_CONFIG_SNAPSHOT, null)
                 applyConfigSnapshotJson(raw)
                 return
             }

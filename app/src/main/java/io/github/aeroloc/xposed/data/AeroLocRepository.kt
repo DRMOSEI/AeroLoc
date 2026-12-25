@@ -51,6 +51,8 @@ object AeroLocRepository {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val registrationLock = Any()
+    // Service callbacks can arrive while libxposed holds its own listener lock.
+    private val serviceLock = Any()
     private val realLocateBypassMutex = Mutex()
     private val recentMockLock = Any()
     private val recentMockCoords = ArrayDeque<LatLng>()
@@ -221,41 +223,43 @@ object AeroLocRepository {
         refreshEngineStatus()
     }
 
+    private fun bindRemotePreferences(service: XposedService) = synchronized(serviceLock) {
+        if (service !== xposedService || remotePrefs != null) return@synchronized
+        runCatching {
+            val rp = service.getRemotePreferences(ConfigKeys.PREFS_GROUP)
+            val localFallback = appContext?.let { getLocalFallbackPrefs(it) }
+            reconcileLocalAndRemote(rp, localFallback)
+            remotePrefs = rp
+            markSyncHealthy()
+        }.onFailure { err ->
+            recordSyncError("RemotePreferences 绑定/同步失败: ${err.message}")
+        }
+    }
+
     private fun registerXposedServiceIfNeeded(force: Boolean = false) {
         synchronized(registrationLock) {
             if (serviceRegistered && !force) return
             runCatching {
                 XposedServiceHelper.registerListener(object : XposedServiceHelper.OnServiceListener {
                     override fun onServiceBind(service: XposedService) {
-                        xposedService = service
-                        appContext?.let { ensureLocalStateLoaded(it) }
-                        runCatching {
-                            val rp = service.getRemotePreferences(ConfigKeys.PREFS_GROUP)
-                            remotePrefs = rp
-                            val localFallback = appContext?.let { getLocalFallbackPrefs(it) }
-                            reconcileLocalAndRemote(rp, localFallback)
-                            markSyncHealthy()
-                        }.onFailure { err ->
-                            recordSyncError("RemotePreferences 绑定/同步失败: ${err.message}")
+                        synchronized(serviceLock) {
+                            remotePrefs = null
+                            localReconciledWithRemote = false
+                            xposedService = service
                         }
                         refreshEngineStatus()
                     }
 
                     override fun onServiceDied(service: XposedService) {
-                        synchronized(registrationLock) {
-                            if (xposedService === service) {
-                                xposedService = null
-                                remotePrefs = null
-                                localReconciledWithRemote = false
-                            }
+                        synchronized(serviceLock) {
+                            if (xposedService !== service) return
+                            xposedService = null
+                            remotePrefs = null
+                            localReconciledWithRemote = false
                             serviceRegistered = false
-                        }
-                        _engineStatus.update {
-                            it.copy(
-                                connected = false,
-                                runningTargets = emptyList(),
-                                selinuxStatus = readSelinuxStatus()
-                            )
+                            _engineStatus.update {
+                                it.copy(connected = false, runningTargets = emptyList(), scope = emptyList())
+                            }
                         }
                     }
                 })
@@ -275,9 +279,6 @@ object AeroLocRepository {
         rp: SharedPreferences,
         localPrefs: SharedPreferences? = appContext?.let { getLocalFallbackPrefs(it) }
     ) {
-        if (localPrefs != null) {
-            localReconciledWithRemote = true
-        }
         val pendingLocalSync = localPrefs?.getBoolean(ConfigKeys.KEY_PENDING_LOCAL_SYNC, false) ?: false
         val localDiskCfg = readConfigFromPrefs(localPrefs)
         val memCfg = _config.value
@@ -326,6 +327,7 @@ object AeroLocRepository {
                 enqueueLocalSnapshotWrite(lp, remoteCfg, pendingLocalSync = false)
             }
         }
+        if (localPrefs != null) localReconciledWithRemote = true
     }
 
     private fun markSyncHealthy() {
@@ -350,6 +352,7 @@ object AeroLocRepository {
             }
             return
         }
+        if (remotePrefs == null) bindRemotePreferences(svc)
         runCatching {
             val api = svc.apiVersion
             val props = svc.frameworkProperties
@@ -368,6 +371,7 @@ object AeroLocRepository {
                 emptyList()
             }
             _engineStatus.update { prev ->
+                if (svc !== xposedService) return@update prev
                 prev.copy(
                     connected = true,
                     apiVersion = api,
@@ -383,7 +387,10 @@ object AeroLocRepository {
             }
         }.onFailure { err ->
             _engineStatus.update {
+                if (svc !== xposedService) return@update it
                 it.copy(
+                    connected = false,
+                    runningTargets = emptyList(),
                     selinuxStatus = selinux,
                     lastHotReloadMessage = "状态刷新异常: ${err.message}"
                 )
@@ -411,6 +418,13 @@ object AeroLocRepository {
             return
         }
         runCatching {
+            // Explicit UI recovery also works when the framework won't reload unchanged code.
+            // An enabled snapshot with a newer revision releases the existing soft-reboot fuse.
+            if (targetSnapshot.isSystemServer && remotePrefs != null && _config.value.enabled &&
+                !realLocateBypassMutex.isLocked
+            ) {
+                updateConfig { it }
+            }
             val extras = Bundle().apply {
                 putLong("trigger_timestamp", System.currentTimeMillis())
                 putString("source", "aeroloc_ui")
@@ -438,13 +452,16 @@ object AeroLocRepository {
      * L3: Aggregates all per-target hot reload callbacks and invokes [onComplete] ONCE with a combined summary.
      */
     fun triggerHotReloadAll(onComplete: (String) -> Unit = {}) {
-        val targets = _engineStatus.value.runningTargets
+        refreshEngineStatus()
+        val status = _engineStatus.value
+        val targets = status.runningTargets
         if (targets.isEmpty()) {
-            postToMain { onComplete("当前没有运行中的 Hook 目标进程") }
+            postToMain { onComplete(status.systemWarning ?: "当前没有运行中的 Hook 目标进程") }
             return
         }
         val remaining = AtomicInteger(targets.size)
         val results = Collections.synchronizedList(mutableListOf<String>())
+        if (status.systemTarget == null) results.add("未重载系统框架，定位可能不生效")
         targets.forEach { target ->
             triggerHotReload(target) { msg ->
                 results.add(msg)

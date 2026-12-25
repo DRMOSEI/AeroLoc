@@ -124,7 +124,11 @@ data class HookedTargetSnapshot(
     val stateName: String,
     val loadedVersionCode: Long,
     val rawTarget: Any? = null
-)
+) {
+    // LSPosed can label the framework process "system" instead of "system_server".
+    val isSystemServer: Boolean
+        get() = uid == 1000 && (processName == "system_server" || processName == "system" || processName == "android")
+}
 
 data class XposedEngineStatus(
     val connected: Boolean = false,
@@ -140,4 +144,18 @@ data class XposedEngineStatus(
     val lastHotReloadMessage: String? = null,
     val lastSyncError: String? = null,
     val syncHealthy: Boolean = true
-)
+) {
+    val systemTarget: HookedTargetSnapshot? get() = runningTargets.firstOrNull { it.isSystemServer }
+
+    val systemWarning: String?
+        get() = when {
+            !connected -> null
+            apiVersion < 102 -> "当前框架不支持 API 102，无法查询系统框架进程。"
+            systemTarget?.stateName == "FAILED" -> "系统框架上次热重载失败，请查看模块日志。"
+            systemTarget?.stateName == "STALE" -> "系统框架仍在使用旧版模块，请执行热重载。"
+            systemTarget != null -> null
+            !hasSystemCap -> "框架未报告系统进程支持，定位模块可能无法加载。"
+            "system" !in scope && "android" !in scope -> "请在 LSPosed 中勾选「系统框架」并重新加载系统框架。"
+            else -> "未检测到 system_server。请等待系统启动完成后刷新，热重载只能更新已加载模块的进程。"
+        }
+}

@@ -90,10 +90,10 @@ fun EngineScreen(
             ) {
                 StatusPill(
                     text = if (status.connected) "XposedService API ${status.apiVersion}" else "模块未激活",
-                    dotColor = if (status.connected) {
-                        AtmosphericTokens.statusSuccess(isDark)
-                    } else {
-                        AtmosphericTokens.statusError(isDark)
+                    dotColor = when {
+                        !status.connected -> AtmosphericTokens.statusError(isDark)
+                        status.systemWarning != null || !status.syncHealthy -> AtmosphericTokens.statusWarning(isDark)
+                        else -> AtmosphericTokens.statusSuccess(isDark)
                     }
                 )
                 Text(
@@ -119,11 +119,20 @@ fun EngineScreen(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 远程配置 ${if (status.hasRemoteCap) "就绪" else "未知"}",
+                text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 远程配置 " +
+                    if (status.connected && status.hasRemoteCap && status.syncHealthy) "就绪" else "未就绪",
                 style = TabularCompactStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            status.systemWarning?.let { warning ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = warning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AtmosphericTokens.statusWarning(isDark)
+                )
+            }
             status.lastHotReloadMessage?.let { msg ->
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -204,7 +213,7 @@ fun EngineScreen(
                     title = { Text("暂无活跃的框架进程", color = pageColors.summary) },
                     summary = {
                         Text(
-                            "激活模块并重启系统后，此处将显示 system 与 com.android.phone。",
+                            "定位需要系统框架进程，电话服务 com.android.phone 仅用于基站功能。",
                             color = pageColors.summary
                         )
                     }
@@ -218,6 +227,13 @@ fun EngineScreen(
                                 color = pageColors.title,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
+                            )
+                        },
+                        summary = {
+                            Text(
+                                text = "${target.stateName} · v${target.loadedVersionCode} · PID ${target.pid}",
+                                color = pageColors.summary,
+                                style = TabularCompactStyle
                             )
                         },
                         trailing = {
